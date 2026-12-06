@@ -52,7 +52,7 @@ AUDIT_REPRO=true
 # 重複チェックで見る「直近に閉じた Issue」の日数
 AUDIT_DEDUP_DAYS=90
 # 1リポジトリの監査に使う上限秒数。0 で無制限。
-# 土 7:00 に始まるので、長引くと 8:00 の nightly と時間が重なる
+# 水・土 7:00 に始まるので、長引くと 8:00 の nightly と時間が重なる
 AUDIT_TIMEOUT=2700
 # 0 より大きいと、今回起票したもののうち repro かつ sev:high のものを
 # この件数まで automation に昇格させる。昇格したものはその日の nightly が実装し、
@@ -72,7 +72,13 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
 # ---- 観点を決める ------------------------------------------------------------
 # shellcheck disable=SC2086  # 空白区切りの一覧を引数に展開する
-LENS="${AUDIT_LENS:-$(audit_pick_lens "$(date '+%V')" $AUDIT_LENSES)}"
+# 週2回 (水・土) 走るので、同じ週の2回で別の観点を見るよう「週番号×2 + 回」で回す。
+# 土日に走ったら +1、それ以外 (水曜の定期実行・手動) は +0
+case "$(date '+%u')" in
+  6|7) AUDIT_SLOT=$(( 10#$(date '+%V') * 2 + 1 )) ;;
+  *)   AUDIT_SLOT=$(( 10#$(date '+%V') * 2 )) ;;
+esac
+LENS="${AUDIT_LENS:-$(audit_pick_lens "$AUDIT_SLOT" $AUDIT_LENSES)}"
 if ! LENS_BRIEF=$(audit_lens_brief "$LENS"); then
   log "❌ 未知の観点: '$LENS' (使えるもの: $AUDIT_DEFAULT_LENSES)"
   exit 1
@@ -130,6 +136,8 @@ ensure_labels() {
     --description "誤った表示や動作。回避策あり" >/dev/null 2>&1 || true
   gh label create "sev:low" --repo "$repo" --color C2E0C6 \
     --description "体験の粗さ・保守性" >/dev/null 2>&1 || true
+  gh label create needs-device-check --repo "$repo" --color D4C5F9 \
+    --description "実機での動作確認が要る。実装しても PR は Draft のまま人の確認を待つ" >/dev/null 2>&1 || true
   gh label create "audit:$LENS" --repo "$repo" --color 5319E7 \
     --description "weekly-audit の観点: $LENS" >/dev/null 2>&1 || true
 }
@@ -145,7 +153,9 @@ build_prompt() {
   - テストが失敗し、問題を再現できた → 本文の「再現テスト」にテストのファイルパス・
     コード全文・実行コマンド・失敗出力の要点を書き、ラベル repro を付ける
     (この clone は捨てられるので、テストは本文にしか残らない。実装する側が本文から書き起こせるようにする)
-  - テストを書けない（テスト基盤の制約、実機が必要など）→ その理由を書き、repro は付けない
+  - テストを書けない（テスト基盤の制約、実機が必要など）→ その理由を書き、repro は付けない。
+    実機（アプリを実際に起動する、外部デバイスをつなぐなど）でしか確かめられないものには
+    ラベル needs-device-check を付ける（実装されても PR は人の確認待ちで止まる）
   - 書いたテストが通ってしまった（問題が実在しなかった）→ 起票しない
 EOF
 )
@@ -184,7 +194,7 @@ ${repro_rules}
   ## 再現テスト  （上のルールに従う）
   ## 完了の判定  （何が満たされれば直ったと言えるか。再現テストが通ること、など）
 - 起票コマンド（本文は mktemp で作った一時ファイルに書いて渡す）:
-  gh issue create --repo ${repo} --label idea --label "audit:${LENS}" --label <sev:high|sev:mid|sev:low> [--label repro] --title "<日本語1行>" --body-file <一時ファイル>
+  gh issue create --repo ${repo} --label idea --label "audit:${LENS}" --label <sev:high|sev:mid|sev:low> [--label repro] [--label needs-device-check] --title "<日本語1行>" --body-file <一時ファイル>
 - 最後に、今回起票した Issue の URL を1行に1つずつ出力して終了（0件なら「起票なし」）
 
 既知の一覧:

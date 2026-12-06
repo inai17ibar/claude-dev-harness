@@ -19,6 +19,10 @@ done
 HARNESS_ROOT=$(cd -P "$(dirname "$_harness_self")/.." && pwd)
 # shellcheck source=../lib/common.sh
 . "$HARNESS_ROOT/lib/common.sh"
+# shellcheck source=../lib/usage.sh
+. "$HARNESS_ROOT/lib/usage.sh"
+# shellcheck source=../lib/nightly.sh
+. "$HARNESS_ROOT/lib/nightly.sh"
 
 NIGHTLY_DIR="$HARNESS_DIR/nightly"
 NIGHTLY_LOG_DIR="$NIGHTLY_DIR/logs"
@@ -88,6 +92,46 @@ MODEL="$CLAUDE_MODEL"
 MIN_BATTERY=30
 DRY_RUN=false
 REPOS_DIR="${REPOS_DIR:-$HOME/repos}"
+
+# ---- 夜の時間帯と使用量 (既定は従来どおりの動き) ----
+# 夜の時間帯 [開始時, 終了時)。夜は枠を使い切る側、昼は手作業に残す側に倒す。
+NIGHT_START=0
+NIGHT_END=8
+# 1回の起動で回す周回数の上限。周回ごとに使用量を見て、余っていれば次の Issue に進む
+NIGHT_MAX_ROUNDS=1
+DAY_MAX_ROUNDS=1
+# 夜の並行数。空なら MAX_PARALLEL と同じ
+NIGHT_MAX_PARALLEL=""
+# 使用量を見るか。見られないとき (API キー運用など) は周回せず従来どおり1周だけ
+USAGE_AWARE=false
+# 5時間枠がこの % 以上なら次の周回を始めない。昼は自分の手作業に残すため低め
+NIGHT_FIVE_HOUR_CAP=90
+DAY_FIVE_HOUR_CAP=50
+# 週の枠がこの % 以上なら始めない
+WEEK_CAP=95
+# 週の枠を「経過した割合 + この値」より多く使っていたら始めない。-1 で判定しない
+WEEK_PACE_MARGIN=15
+# 使用量の問い合わせに使うモデル (1往復だけ)
+USAGE_PROBE_MODEL="haiku"
+# ステータスラインのスナップショットがこの秒数以内なら問い合わせを省く
+USAGE_SNAPSHOT_FILE="$HOME/.claude/stream-deck-usage.json"
+USAGE_SNAPSHOT_MAX_AGE=600
+
+# ---- idea の自動選択 (既定は無効 = 人が automation を付ける) ----
+# >0 にすると、夜の時間帯に automation の列が空いた分だけ、idea から優先度順に
+# この件数/24時間まで automation を付けて実装に回す。PR はマージしない (人が朝に判断する)
+AUTO_PICK_MAX_PER_DAY=0
+# エージェントの未マージ PR がこの件数以上あれば選ばない (朝に見られる量に抑える)
+AUTO_PICK_MAX_OPEN_PRS=5
+# このラベルが付いたものは選ばない
+AUTO_PICK_EXCLUDE_LABELS="hold wontfix needs-human"
+# 本文がこの字数未満のものは選ばない (エージェントは本文だけを仕様として読む)
+AUTO_PICK_MIN_BODY=120
+# タイトルにこの語を含むものを少し優先する (データ消失系を先に)
+AUTO_PICK_BOOST_WORDS="消え 消す 消し 削除 壊れ 失わ 上書き"
+# auto-merge.yml を置いたリポジトリでは、自動で選んだものがレビュー後にそのまま
+# マージされてしまうので既定では選ばない。それでよければ true
+AUTO_PICK_ALLOW_AUTOMERGE=false
 
 if [ -f "$CONFIG_FILE" ]; then
   log "📝 設定読み込み: $CONFIG_FILE"
@@ -172,93 +216,253 @@ if [ "$fail_count" -ge 3 ]; then
   exit 7
 fi
 
-# ---- Issue収集 ----
-log ""
-log "📋 対象Issue収集..."
+# ---- 二重起動の防止 ----
+# 周回すると1回の起動が次の起動時刻 (2時間後) をまたぐことがある
+LOCK_DIR="$NIGHTLY_DIR/.lock"
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  old_pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+  if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+    log "⏭️  前回の実行がまだ動いている (pid $old_pid)。今回は見送る"
+    echo "FINAL_STATUS=no_work" >> "$RUN_LOG"
+    exit 0
+  fi
+  rm -rf "$LOCK_DIR"
+  mkdir "$LOCK_DIR" || { log "❌ ロックを取れない: $LOCK_DIR"; exit 8; }
+fi
+echo "$$" > "$LOCK_DIR/pid"
 
-TARGET_REPOS=""
-TARGET_TOTAL=0
 TMP_PLAN=$(mktemp)
-trap 'rm -f "$TMP_PLAN"' EXIT
+trap 'rm -f "$TMP_PLAN"; rm -rf "$LOCK_DIR"' EXIT
 
-for repo in $REPO_LIST; do
-  log "  リポジトリ: $repo"
-  issues=$(gh issue list --repo "$repo" --state open \
-    --label "$LABEL_FILTER" --limit "$MAX_ISSUES_PER_REPO" \
-    --json number,title 2>/dev/null || echo "[]")
+USAGE_DIR="$HARNESS_DIR/usage"
+AUTO_PICK_LEDGER="$NIGHTLY_DIR/autopick.tsv"
+HANDLED=""          # この起動で既に spawn-agents に渡した "repo#番号"
+TARGET_TOTAL=0
+ROUND=0
+STOP_REASON=""
+USAGE_START=""
+USAGE_LAST=""
 
-  merged=$(gh api graphql -F owner="${repo%%/*}" -F name="${repo#*/}" \
-    -F label="$LABEL_FILTER" -F limit="$MAX_ISSUES_PER_REPO" \
-    -f query="$MERGED_ISSUES_QUERY" 2>/dev/null | merged_issue_prs)
-  while IFS=$'\t' read -r num pr; do
-    [ -n "$num" ] || continue
+is_night() { usage_hour_in "$(date '+%H')" "$NIGHT_START" "$NIGHT_END"; }
+
+# check_usage — 次の周回を始めてよいか。0=始める 1=止める 2=分からない
+check_usage() {
+  local line five fr week wr cap verdict rc
+  $USAGE_AWARE || return 2
+  if ! line=$(usage_read "$USAGE_SNAPSHOT_FILE" "$USAGE_SNAPSHOT_MAX_AGE" \
+      "$USAGE_PROBE_MODEL" "$USAGE_DIR/last-probe.jsonl" "$USAGE_DIR/latest.json"); then
+    log "  📉 使用量を読めませんでした (生ログ: $USAGE_DIR/last-probe.jsonl)"
+    return 2
+  fi
+  # shellcheck disable=SC2086
+  set -- $line
+  five=$1 fr=$2 week=$3 wr=$4
+  [ -n "$USAGE_START" ] || USAGE_START="5h ${five}% / 週 ${week}%"
+  USAGE_LAST="5h ${five}% / 週 ${week}%"
+  if is_night; then cap=$NIGHT_FIVE_HOUR_CAP; else cap=$DAY_FIVE_HOUR_CAP; fi
+  verdict=$(usage_decide "$(date +%s)" "$five" "$week" "$wr" "$cap" "$WEEK_CAP" "$WEEK_PACE_MARGIN")
+  rc=$?
+  log "  📈 使用量: 5時間枠 ${five}% (リセット ${fr}) / 週 ${week}% (リセット ${wr}) → ${verdict}"
+  [ "$rc" -eq 1 ] && STOP_REASON="${verdict#stop }"
+  return "$rc"
+}
+
+# auto_pick <repo> <いま列にある件数> — 夜だけ、空いた分を idea から選んで automation を付ける
+auto_pick() {
+  local repo="$1" queued="$2" room used open_prs prs attempted picks num
+  [ "${AUTO_PICK_MAX_PER_DAY:-0}" -gt 0 ] 2>/dev/null || return 0
+  is_night || return 0
+  room=$((MAX_ISSUES_PER_REPO - queued))
+  [ "$room" -gt 0 ] || return 0
+  used=$(nightly_ledger_count "$AUTO_PICK_LEDGER" "$repo" 86400)
+  [ $((AUTO_PICK_MAX_PER_DAY - used)) -lt "$room" ] && room=$((AUTO_PICK_MAX_PER_DAY - used))
+  if [ "$room" -le 0 ]; then
+    log "    🤖 自動選択: 24時間の上限 ${AUTO_PICK_MAX_PER_DAY} 件に達している"
+    return 0
+  fi
+  if [ "$AUTO_PICK_ALLOW_AUTOMERGE" != "true" ] \
+     && gh api "repos/$repo/contents/.github/workflows/auto-merge.yml" --silent >/dev/null 2>&1; then
+    log "    🤖 自動選択: $repo には auto-merge.yml があり、選んだものが人を通らずマージされるので選ばない"
+    return 0
+  fi
+  prs=$(gh pr list --repo "$repo" --state all --limit 200 \
+    --json number,state,headRefName,title 2>/dev/null) || { log "    ⚠️  PR 一覧を取れないので自動選択しない"; return 0; }
+  open_prs=$(printf '%s' "$prs" | jq '[.[] | select(.state == "OPEN")
+    | select((.headRefName // "") | startswith("agent/issue-"))] | length')
+  if [ "$open_prs" -ge "$AUTO_PICK_MAX_OPEN_PRS" ]; then
+    log "    🤖 自動選択: 未マージのエージェント PR が ${open_prs} 件 (上限 ${AUTO_PICK_MAX_OPEN_PRS})。朝の判断を待つ"
+    return 0
+  fi
+  [ $((AUTO_PICK_MAX_OPEN_PRS - open_prs)) -lt "$room" ] && room=$((AUTO_PICK_MAX_OPEN_PRS - open_prs))
+  # PR を作ったもの・開いた PR が触れているもの・この起動で既に渡したものは選ばない
+  attempted="$(printf '%s' "$prs" | nightly_attempted_issues) $(printf '%s\n' $HANDLED | sed -n "s|^$repo#||p" | tr '\n' ' ')"
+  picks=$(gh issue list --repo "$repo" --state open --label idea --limit 200 \
+      --json number,title,body,labels 2>/dev/null \
+    | nightly_rank_ideas "$AUTO_PICK_EXCLUDE_LABELS" "$AUTO_PICK_MIN_BODY" "$attempted" "$AUTO_PICK_BOOST_WORDS" \
+    | head -n "$room")
+  for num in $picks; do
     if $DRY_RUN; then
-      log "    [DRY_RUN] #$num は PR #$pr でマージ済み。閉じて対象から外す"
-    elif gh issue close "$num" --repo "$repo" --reason completed \
-        --comment "PR #$pr でマージ済みのため閉じます (Nightly Harness)" >/dev/null 2>&1; then
-      log "    ✅ #$num は PR #$pr でマージ済み。閉じて対象から外しました"
-    else
-      log "    ⚠️  #$num は PR #$pr でマージ済みだが閉じられなかった。対象からは外す"
+      log "    [DRY_RUN] 🤖 自動選択: #$num に automation を付ける"
+      continue
     fi
-    # 閉じられなくても、もう一度エージェントを起動する意味はない
-    issues=$(printf '%s' "$issues" | jq -c --argjson n "$num" '[.[] | select(.number != $n)]')
-  done <<EOF
+    if gh issue edit "$num" --repo "$repo" --add-label "$LABEL_FILTER" >/dev/null 2>&1; then
+      gh issue comment "$num" --repo "$repo" --body "夜間ジョブが idea から自動で選び、実装に回しました。PR はマージせずに残します。流したくなければ \`$LABEL_FILTER\` を外し、\`hold\` を付けてください (Nightly Harness)" >/dev/null 2>&1 || true
+      printf '%s\t%s\t%s\n' "$(date +%s)" "$repo" "$num" >> "$AUTO_PICK_LEDGER"
+      log "    🤖 自動選択: #$num → $LABEL_FILTER"
+    else
+      log "    ⚠️  #$num にラベルを付けられなかった"
+    fi
+  done
+}
+
+# fetch_queue <repo> — automation の付いた Open Issue のうち、この起動でまだ渡していないものを
+#   MAX_ISSUES_PER_REPO 件まで JSON で返す。渡したものは PR が立っても automation が
+#   付いたままなので、多めに取ってから外す (先頭 N 件だけ取ると、渡し済みで埋まる)
+fetch_queue() {
+  local repo="$1" handled
+  handled=$(printf '%s\n' $HANDLED | sed -n "s|^$repo#||p" | tr '\n' ' ')
+  gh issue list --repo "$repo" --state open --label "$LABEL_FILTER" --limit 100 \
+      --json number,title 2>/dev/null \
+    | jq -c --arg h "$handled" --argjson max "$MAX_ISSUES_PER_REPO" '
+        ($h | split(" ") | map(select(length > 0) | tonumber)) as $hn
+        | [.[] | select(.number as $n | $hn | index($n) | not)] | .[:$max]' 2>/dev/null \
+    || echo "[]"
+}
+
+# collect_round — 今回の周回で実装する Issue を TMP_PLAN に書き、件数を ROUND_TOTAL に入れる。
+# ログを出すので $(...) で呼ばない
+collect_round() {
+  local repo issues merged merged_list count nums total=0 num pr
+  : > "$TMP_PLAN"
+  for repo in $REPO_LIST; do
+    merged_list="[]"
+    log "  リポジトリ: $repo"
+    issues=$(fetch_queue "$repo")
+
+    merged=$(gh api graphql -F owner="${repo%%/*}" -F name="${repo#*/}" \
+      -F label="$LABEL_FILTER" -F limit="$MAX_ISSUES_PER_REPO" \
+      -f query="$MERGED_ISSUES_QUERY" 2>/dev/null | merged_issue_prs)
+    while IFS=$'\t' read -r num pr; do
+      [ -n "$num" ] || continue
+      if $DRY_RUN; then
+        log "    [DRY_RUN] #$num は PR #$pr でマージ済み。閉じて対象から外す"
+      elif gh issue close "$num" --repo "$repo" --reason completed \
+          --comment "PR #$pr でマージ済みのため閉じます (Nightly Harness)" >/dev/null 2>&1; then
+        log "    ✅ #$num は PR #$pr でマージ済み。閉じて対象から外しました"
+      else
+        log "    ⚠️  #$num は PR #$pr でマージ済みだが閉じられなかった。対象からは外す"
+      fi
+      # 閉じられなくても、もう一度エージェントを起動する意味はない
+      issues=$(printf '%s' "$issues" | jq -c --argjson n "$num" '[.[] | select(.number != $n)]')
+      merged_list=$(printf '%s' "$merged_list" | jq -c --argjson n "$num" '. + [$n]')
+    done <<EOF
 $merged
 EOF
 
-  count=$(printf '%s' "$issues" | jq 'length' 2>/dev/null || echo 0)
-  log "    Open Issue数 (label=$LABEL_FILTER): $count"
-  [ "$count" -gt 0 ] || continue
+    count=$(printf '%s' "$issues" | jq 'length' 2>/dev/null || echo 0)
+    if [ "$count" -lt "$MAX_ISSUES_PER_REPO" ]; then
+      auto_pick "$repo" "$count"
+      issues=$(fetch_queue "$repo" | jq -c --argjson m "$merged_list" '[.[] | select(.number as $n | $m | index($n) | not)]')
+      count=$(printf '%s' "$issues" | jq 'length' 2>/dev/null || echo 0)
+    fi
+    log "    Open Issue数 (label=$LABEL_FILTER, 未着手): $count"
+    [ "$count" -gt 0 ] || continue
 
-  printf '%s' "$issues" | jq -r '.[] | "      #\(.number): \(.title)"'
-  nums=$(printf '%s' "$issues" | jq -r '[.[].number] | join(" ")')
-  printf '%s\t%s\n' "$repo" "$nums" >> "$TMP_PLAN"
-  TARGET_REPOS="$TARGET_REPOS $repo"
-  TARGET_TOTAL=$((TARGET_TOTAL + count))
+    printf '%s' "$issues" | jq -r '.[] | "      #\(.number): \(.title)"'
+    nums=$(printf '%s' "$issues" | jq -r '[.[].number] | join(" ")')
+    printf '%s\t%s\n' "$repo" "$nums" >> "$TMP_PLAN"
+    total=$((total + count))
+  done
+  ROUND_TOTAL=$total
+}
+
+run_round() {
+  local repo nums local_path db parallel=$MAX_PARALLEL num
+  if is_night && [ -n "$NIGHT_MAX_PARALLEL" ]; then parallel=$NIGHT_MAX_PARALLEL; fi
+  while IFS=$'\t' read -r repo nums; do
+    [ -n "$repo" ] || continue
+    log ""
+    log "── $repo ──"
+
+    local_path="$REPOS_DIR/$(basename "$repo")"
+    if [ ! -d "$local_path/.git" ]; then
+      log "  📥 clone: $repo → $local_path"
+      mkdir -p "$REPOS_DIR"
+      git clone "https://github.com/$repo.git" "$local_path" 2>&1 | tail -3
+    else
+      log "  🔄 最新化: $local_path"
+      git -C "$local_path" fetch --all --prune 2>&1 | tail -3
+      db=$(git -C "$local_path" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||')
+      git -C "$local_path" checkout "${db:-main}" 2>&1 | tail -1
+      git -C "$local_path" pull --ff-only 2>&1 | tail -1
+    fi
+
+    for num in $nums; do HANDLED="$HANDLED $repo#$num"; done
+    log "  実行: spawn-agents --pr -j $parallel --model $MODEL $nums"
+    if $DRY_RUN; then
+      log "  [DRY_RUN] 実行スキップ"
+      continue
+    fi
+
+    (
+      cd "$local_path" || exit 1
+      # shellcheck disable=SC2086
+      spawn-agents --pr -j "$parallel" --model "$MODEL" $nums
+    ) 2>&1 || log "  ⚠️  spawn-agents 終了コード非ゼロ"
+  done < "$TMP_PLAN"
+}
+
+# ---- 周回 ----
+# 1周 = 使用量を見る → 対象を集める (夜は idea から補充) → spawn-agents。
+# 夜は枠が余っている限り次の Issue に進み、上限・時間帯の終わり・対象切れで止まる。
+while :; do
+  ROUND=$((ROUND + 1))
+  if is_night; then max_rounds=$NIGHT_MAX_ROUNDS; mode="夜"; else max_rounds=$DAY_MAX_ROUNDS; mode="昼"; fi
+  if [ "$ROUND" -gt "$max_rounds" ]; then
+    [ "$ROUND" -gt 1 ] && STOP_REASON="${STOP_REASON:-周回上限 ${max_rounds} (${mode})}"
+    break
+  fi
+  log ""
+  log "🔁 周回 ${ROUND}/${max_rounds} (${mode})"
+
+  check_usage
+  urc=$?
+  if [ "$urc" -eq 1 ]; then
+    log "  ⏸️  使用量の上限に近いので、この周回は始めない (${STOP_REASON})"
+    break
+  fi
+  if [ "$urc" -eq 2 ] && [ "$ROUND" -gt 1 ]; then
+    log "  ⏸️  使用量が分からないので2周目以降は回さない"
+    STOP_REASON="使用量不明"
+    break
+  fi
+
+  log "📋 対象Issue収集..."
+  ROUND_TOTAL=0
+  collect_round
+  round_total=$ROUND_TOTAL
+  log "🎯 この周回の対象: ${round_total} 件"
+  if [ "$round_total" -eq 0 ]; then
+    [ "$ROUND" -gt 1 ] && STOP_REASON="${STOP_REASON:-対象切れ}"
+    break
+  fi
+  TARGET_TOTAL=$((TARGET_TOTAL + round_total))
+
+  log ""
+  log "🚀 spawn-agents 実行..."
+  run_round
+  $DRY_RUN && { STOP_REASON="DRY_RUN"; break; }
 done
 
-log ""
-log "🎯 処理対象合計: $TARGET_TOTAL 件"
 if [ "$TARGET_TOTAL" -eq 0 ]; then
-  log "✨ 処理するIssueはありません。終了。"
+  if [ -n "$STOP_REASON" ]; then
+    log "⏸️  使用量のため何も始めませんでした (${STOP_REASON})"
+  else
+    log "✨ 処理するIssueはありません。終了。"
+  fi
   echo "FINAL_STATUS=no_work" >> "$RUN_LOG"
   exit 0
 fi
-
-# ---- 実行 ----
-log ""
-log "🚀 spawn-agents 実行..."
-
-while IFS=$'\t' read -r repo nums; do
-  [ -n "$repo" ] || continue
-  log ""
-  log "── $repo ──"
-
-  local_path="$REPOS_DIR/$(basename "$repo")"
-  if [ ! -d "$local_path/.git" ]; then
-    log "  📥 clone: $repo → $local_path"
-    mkdir -p "$REPOS_DIR"
-    git clone "https://github.com/$repo.git" "$local_path" 2>&1 | tail -3
-  else
-    log "  🔄 最新化: $local_path"
-    git -C "$local_path" fetch --all --prune 2>&1 | tail -3
-    db=$(git -C "$local_path" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's|refs/remotes/origin/||')
-    git -C "$local_path" checkout "${db:-main}" 2>&1 | tail -1
-    git -C "$local_path" pull --ff-only 2>&1 | tail -1
-  fi
-
-  log "  実行: spawn-agents --pr -j $MAX_PARALLEL --model $MODEL $nums"
-  if $DRY_RUN; then
-    log "  [DRY_RUN] 実行スキップ"
-    continue
-  fi
-
-  (
-    cd "$local_path" || exit 1
-    # shellcheck disable=SC2086
-    spawn-agents --pr -j "$MAX_PARALLEL" --model "$MODEL" $nums
-  ) 2>&1 || log "  ⚠️  spawn-agents 終了コード非ゼロ"
-done < "$TMP_PLAN"
 
 # ---- サマリー ----
 log ""
@@ -285,6 +489,10 @@ merged=$(count_event merged)
 failed=$(count_event failed)
 # 自動レビューの指摘で止めた PR。人がラベルを外すまでマージされない。
 held=$(count_event held)
+# 実機での確認待ちとして Draft のまま残した PR。朝のまとめで知らせる
+device=$(count_event device_check)
+device_list=$(grep "^HARNESS_EVENT:device_check " "$RUN_LOG" 2>/dev/null \
+  | sed -E 's/.*issue=([0-9]+) pr=([0-9?]+) url=([^ ]*).*/  #\1 → PR #\2 \3/' || true)
 held_list=$(grep "^HARNESS_EVENT:held " "$RUN_LOG" 2>/dev/null \
   | sed -E 's/.*issue=([0-9]+) pr=([0-9]+) url=([^ ]*).*/  #\1 → PR #\2 \3/' || true)
 
@@ -312,6 +520,7 @@ cat > "$SUMMARY_FILE" << EOF
   失敗: ${failed}
 PR作成: ${pr_created}
 レビューで停止: ${held}
+実機確認待ち: ${device}
 マージ予約: ${merge_scheduled}
 マージ完了: ${merged}
 ${stuck_list:+
@@ -320,7 +529,12 @@ ${stuck_list}
 }${held_list:+
 🔍 レビューの指摘で止めた PR (読んで review-findings を外すとマージ):
 ${held_list}
+}${device_list:+
+📱 実機での確認待ち (確かめて needs-device-check を外し、Ready にしてからマージ):
+${device_list}
 }
+周回: ${ROUND}${STOP_REASON:+ (止めた理由: ${STOP_REASON})}
+使用量: ${USAGE_START:-不明}${USAGE_LAST:+ → ${USAGE_LAST}}
 モデル: ${MODEL}
 ログ: ${RUN_LOG}
 EOF

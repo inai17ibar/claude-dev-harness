@@ -189,12 +189,55 @@ vi ~/.claude-harness/nightly/config.sh   # REPOS を書く
 
 | ジョブ | スケジュール | 動作 |
 |---|---|---|
-| `com.harness.nightly` | 2:00 と 8〜22時の偶数時 | `automation` ラベルの Issue を `spawn-agents --pr` で実装 |
-| `com.harness.weekly-audit` | 土 7:00 | コードベースを監査して `idea` ラベルの Issue を起票するだけ (実装はしない) |
+| `com.harness.nightly` | 0〜22時の偶数時 | `automation` ラベルの Issue を `spawn-agents --pr` で実装。夜は使用量を見ながら周回する (下記) |
+| `com.harness.weekly-audit` | 水・土 7:00 | コードベースを監査して `idea` ラベルの Issue を起票するだけ (実装はしない) |
+| `com.harness.morning-digest` | 7:30 | 夜のうちに立った PR を状態ごとに1通にまとめて通知する (読むだけ) |
+
+#### 夜に枠を使い切る
+
+サブスクの枠は使わなければ5時間ごと・週ごとに消えます。寝ている間に使い切り、
+朝はマージを判断するだけ、という回し方を `config.sh` で有効にできます (既定はすべて無効で、従来どおり1周だけ)。
+
+| 設定 | 既定 | 中身 |
+|---|---|---|
+| `NIGHT_START` / `NIGHT_END` | `0` / `8` | 夜の時間帯 `[開始, 終了)` |
+| `NIGHT_MAX_ROUNDS` | `1` | 1回の起動で回す周回数。周回ごとに使用量を見て、余っていれば次の Issue に進む |
+| `NIGHT_MAX_PARALLEL` | (`MAX_PARALLEL`) | 夜の並行数 |
+| `USAGE_AWARE` | `false` | 周回の前に5時間枠・週の枠を読む。読めなければ1周で止まる |
+| `NIGHT_FIVE_HOUR_CAP` / `DAY_FIVE_HOUR_CAP` | `90` / `50` | 5時間枠がこの % 以上なら次の周回を始めない。昼は手作業に残す |
+| `WEEK_CAP` / `WEEK_PACE_MARGIN` | `95` / `15` | 週の枠の上限と、「経過割合 + 余裕」より先に使っていたら止める余裕 (`-1` で無効) |
+| `AUTO_PICK_MAX_PER_DAY` | `0` | `>0` で、夜だけ `automation` の列が空いた分を `idea` から優先度順に選ぶ (24時間あたりの上限) |
+| `AUTO_PICK_MAX_OPEN_PRS` | `5` | エージェントの未マージ PR がこれ以上なら選ばない (朝に見られる量に抑える) |
+
+使用量は `claude -p --output-format stream-json --verbose` が毎回出す `rate_limit_event` から読みます
+(ステータスラインは `claude -p` では呼ばれません)。周回の前に短い問い合わせを1往復投げ、
+結果を `~/.claude-harness/usage/latest.json` に Stream Deck プラグインと同じ形で残します。
+ステータスラインが書いた `~/.claude/stream-deck-usage.json` が10分以内なら問い合わせは省きます。
+`rate_limit_event` の中身の形は公開されていないので、読めないときは
+`~/.claude-harness/usage/last-probe.jsonl` に生の出力が残ります。
+
+自動選択の優先度は「深刻度 (high/mid/なし/low) + 再現済み + タイトルにデータ消失系の語」で、同点なら古い順。
+`hold` `wontfix` `needs-human` が付いたもの、本文が薄いもの、エージェントが一度でも PR を作ったもの
+(人が閉じたものを毎晩作り直さないため)、開いている PR がタイトルで触れているものは選びません。
+選んだ Issue には `automation` を付けてコメントを残すので、止めたければ `automation` を外して `hold` を付けます。
+**`auto-merge.yml` を置いたリポジトリでは既定で自動選択しません** (選んだものが人を通らずマージされるため)。
+
+#### 実機での確認が要る変更は PR で止める
+
+テストでは確かめきれず、アプリを実際に起動したりデバイスをつないだりして確かめる必要がある変更は、
+`needs-device-check` ラベル付きの **Draft PR のまま止めます**。自動レビューが終わっても Ready にせず、
+`--merge` でも自動マージを予約せず、`auto-merge.yml` もこのラベルがあればマージしません。
+
+どれが該当するかは2通りで決まります。
+
+- Issue に `needs-device-check` が付いている (人が付けるか、監査が「実機でしか確かめられない」と判断して付ける)
+- 実装したエージェントが `NEEDS_DEVICE_CHECK: <手順>` を出力した。手順は PR 本文の「📱 実機での確認」に載る
+
+実機で確かめたら、ラベルを外して Ready にしてからマージしてください。朝のまとめでは「📱 実機確認待ち」として並びます。
 
 #### weekly-audit の観点と再現テスト
 
-監査は週ごとに観点を1つに絞って深く見ます。同じ問いで毎週見ると、同じ種類の Issue
+監査は1回ごとに観点を1つに絞って深く見ます (週2回なので、6観点を3週で1周します)。同じ問いで毎週見ると、同じ種類の Issue
 ばかりが出て、見ていない観点は永久に見ないままになるためです (sTune では34件中
 セキュリティが0件でした)。
 
@@ -303,7 +346,7 @@ harness-collect-metrics | jq .summary
 | 段階 | 手段 |
 |---|---|
 | 思いつきを記録する | `idea` スキル。1行言うだけで `idea` ラベルの Issue になる |
-| 機械が探す | `weekly-audit`。土 7:00 に週替わりの観点で監査し、再現テストつきで `idea` を起票する |
+| 機械が探す | `weekly-audit`。水・土 7:00 に回ごとに観点を替えて監査し、再現テストつきで `idea` を起票する |
 | **選ぶ** | **`idea-triage` スキル。「選別して」で一覧を出し、番号で選ぶ** |
 | 実装する | nightly / `spawn-agents` |
 
@@ -387,6 +430,7 @@ harness-collect-metrics | jq .summary
 | `review-pending` | 自動レビュー中 | harness（レビューが終われば自動で外れる） |
 | `needs-attention` | 機械が進めない（CI失敗・コンフリクト） | harness（直れば自動で外れる） |
 | `review-findings` | 自動レビューが指摘を出した | **人間**（読んで納得したら） |
+| `needs-device-check` | 実機での動作確認待ち (Draft のまま) | **人間**（実機で確かめたら） |
 
 `needs-attention` が付くと理由（落ちたチェック名やコンフリクト）が PR にコメントされます。
 ラベルは通知であると同時に「もう知らせた」という記録でもあります。nightly は1日9回走るので、

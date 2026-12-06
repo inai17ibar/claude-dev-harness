@@ -326,6 +326,44 @@ if should_run "draft-gate"; then
   ) && ok "Draft gate failure scenarios" || ng "Draft gate failure scenarios"
 fi
 
+# 実機確認が要る PR は、レビューの有無にかかわらず Draft + ラベルで作り、Ready にもマージにも進めない
+if should_run "device-check"; then
+  (
+    # shellcheck disable=SC1090
+    . /dev/stdin <<< "$(sed -n '/^create_pr()/,/^}/p; /^release_review()/,/^}/p' "$ROOT/bin/spawn-agents.sh")"
+    calls=$(mktemp)
+    # shellcheck disable=SC2034
+    AUTO_MERGE=true ADMIN_MERGE=true REVIEW_PENDING_LABEL=review-pending REVIEW_LABEL=review-findings
+    harness_log() { :; }
+    harness_retry() { shift 2; "$@"; }
+    emit() { echo "event $*" >> "$calls"; }
+    base_ref() { echo main; }
+    git() { case "$*" in *rev-parse*) echo agent/issue-1-test ;; *rev-list*) echo 1 ;; esac; }
+    gh() {
+      echo "gh $*" >> "$calls"
+      case "$1 $2" in
+        "pr create") echo https://github.com/owner/repo/pull/9 ;;
+        "pr view") echo true ;;
+      esac
+    }
+    review_pr() { release_review "$1" "$3"; }
+    for review in true false; do
+      : > "$calls"
+      # shellcheck disable=SC2034
+      DO_REVIEW=$review DEVICE_HOLD=true DEVICE_STEPS="- 実機で USB をつないで転送する"
+      create_pr 1 /unused title >/dev/null
+      grep '^gh pr create' "$calls" | grep -q -- '--draft' || exit 1
+      grep '^gh pr create' "$calls" | grep -q -- '--label needs-device-check' || exit 1
+      grep -q '実機で USB をつないで転送する' "$calls" || exit 1
+      grep -q '^event device_check issue=1 pr=9' "$calls" || exit 1
+      [ "$(grep -c '^gh pr ready' "$calls")" = 0 ] || exit 1
+      [ "$(grep -c '^gh pr merge' "$calls")" = 0 ] || exit 1
+    done
+    rm -f "$calls"
+  ) && ok "device-check: 実機確認待ちは Draft + ラベルで作り、Ready にもマージにも進めない" \
+    || ng "device-check: 実機確認待ちは Draft + ラベルで作り、Ready にもマージにも進めない"
+fi
+
 # ---- worktree-clean のブランチ抽出 ---------------------------------------
 group "worktree-clean — git branch --merged の行頭マーカー"
 # "+ " は他の worktree でチェックアウト中の印。剥がし忘れると
@@ -555,6 +593,205 @@ STUB
     *) ng "audit: 未知の観点と分かるメッセージを出す ($out)" ;;
   esac
   rm -rf "$tmph"
+fi
+
+# ---- 使用量 (lib/usage.sh) -------------------------------------------------
+group "usage — rate_limit_event とスナップショットを読む"
+if should_run "usage"; then
+  # shellcheck disable=SC2034  # lib/usage.sh が parser の場所を決めるのに使う
+  HARNESS_ROOT="$ROOT"
+  # shellcheck source=../lib/common.sh
+  . "$ROOT/lib/common.sh"
+  # shellcheck source=../lib/usage.sh
+  . "$ROOT/lib/usage.sh"
+
+  # 入れ子 (rate_limit_info に種類と割合) の形。0〜1 の割合は % に直す
+  got=$(printf '%s\n' \
+    '{"type":"system","subtype":"init"}' \
+    '{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.05,"resetsAt":1765050600}}' \
+    '{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"seven_day","utilization":0.16,"resetsAt":1765036800}}' \
+    '{"type":"result","subtype":"success"}' | usage_parse)
+  assert_eq "5 1765050600 16 1765036800" "$got" "usage: 入れ子の rate_limit_event (種類ごとに1行)"
+
+  # 1行に両方の枠、ISO 時刻、ミリ秒
+  got=$(printf '%s\n' \
+    '{"type":"rate_limit_event","rate_limits":{"five_hour":{"utilization":0.42,"resets_at":"2026-12-07T05:00:00Z"},"seven_day":{"utilization":0.3,"resets_at":1765500000000}}}' \
+    | usage_parse)
+  assert_eq "42 1796619600 30 1765500000" "$got" "usage: 1行に両方の枠・ISO時刻・ミリ秒"
+
+  # 後から出た値を使う
+  got=$(printf '%s\n' \
+    '{"type":"rate_limit_event","five_hour":{"utilization":0.10,"resets_at":100}}' \
+    '{"type":"rate_limit_event","five_hour":{"utilization":0.20,"resets_at":100}}' | usage_parse)
+  assert_eq "20 100 - -" "$got" "usage: 同じ枠が2回出たら後の値、無い枠は -"
+
+  # ステータスラインのスナップショット (used_percentage は最初から %)
+  got=$(printf '%s' '{"captured_at":1,"rate_limits":{"five_hour":{"used_percentage":63.4,"resets_at":200},"seven_day":{"used_percentage":1,"resets_at":300}}}' | usage_parse)
+  assert_eq "63 200 1 300" "$got" "usage: スナップショットの used_percentage は % のまま"
+
+  if printf '%s\n' '{"type":"result","subtype":"success"}' | usage_parse >/dev/null; then
+    ng "usage: 枠が無ければ失敗する"
+  else
+    ok "usage: 枠が無ければ失敗する"
+  fi
+
+  snapdir=$(mktemp -d)
+  usage_write_snapshot "$snapdir/latest.json" 12 1000 34 2000 test
+  assert_eq "12 1000 34 2000" "$(usage_parse < "$snapdir/latest.json")" "usage: 書いたスナップショットを読み戻せる (Stream Deck と同じ形)"
+  age=$(usage_snapshot_age "$snapdir/latest.json")
+  if [ "${age:-99}" -le 5 ]; then ok "usage: スナップショットの経過秒数"; else ng "usage: スナップショットの経過秒数 ($age)"; fi
+  rm -rf "$snapdir"
+
+  now=1000000
+  wr=$((now + 302400))   # 週の半分が経過 (経過 50%)
+  assert_eq "go" "$(usage_decide $now 40 50 $wr 90 95 15)" "usage: 余裕があれば go"
+  assert_eq "stop five_hour=90%>=90%" "$(usage_decide $now 90 10 $wr 90 95 15)" "usage: 5時間枠が上限なら止める"
+  assert_eq "stop seven_day=95%>=95%" "$(usage_decide $now 10 95 $wr 90 95 -1)" "usage: 週の枠が上限なら止める"
+  case "$(usage_decide $now 10 66 $wr 90 95 15)" in
+    "stop seven_day_pace"*) ok "usage: 週の枠をペースより先に使っていたら止める" ;;
+    *) ng "usage: 週の枠をペースより先に使っていたら止める ($(usage_decide $now 10 66 $wr 90 95 15))" ;;
+  esac
+  assert_eq "go" "$(usage_decide $now 10 66 $wr 90 95 -1)" "usage: ペース判定は -1 で無効"
+  assert_eq "go" "$(usage_decide $now - 20 $wr 90 95 15)" "usage: 5時間枠だけ分からなくても週で判断する"
+  usage_decide $now - - - 90 95 15 >/dev/null
+  assert_eq "2" "$?" "usage: どちらも分からなければ 2 (従来どおり1周)"
+
+  if usage_hour_in 03 0 8 && ! usage_hour_in 08 0 8 && usage_hour_in 23 23 7 \
+     && usage_hour_in 02 23 7 && ! usage_hour_in 12 23 7; then
+    ok "usage: 夜の時間帯 (日をまたぐ指定と 0 埋め)"
+  else
+    ng "usage: 夜の時間帯 (日をまたぐ指定と 0 埋め)"
+  fi
+fi
+
+# ---- idea の自動選択 (lib/nightly.sh) --------------------------------------
+group "nightly — idea から自動で選ぶ順番"
+if should_run "autopick"; then
+  # shellcheck source=../lib/nightly.sh
+  . "$ROOT/lib/nightly.sh"
+  body=$(printf 'x%.0s' $(seq 1 130))
+  issues=$(jq -n --arg b "$body" '[
+    {number: 10, title: "DBから曲が消える", body: $b, labels: [{name: "idea"}]},
+    {number: 5,  title: "a", body: $b, labels: [{name: "idea"}, {name: "sev:high"}, {name: "repro"}]},
+    {number: 7,  title: "本文が薄い", body: "短い", labels: [{name: "idea"}]},
+    {number: 8,  title: "c", body: $b, labels: [{name: "idea"}, {name: "hold"}]},
+    {number: 9,  title: "d", body: $b, labels: [{name: "idea"}]},
+    {number: 3,  title: "e", body: $b, labels: [{name: "idea"}]},
+    {number: 4,  title: "f", body: $b, labels: [{name: "idea"}, {name: "automation"}]},
+    {number: 6,  title: "g", body: $b, labels: [{name: "idea"}, {name: "sev:low"}]}
+  ]')
+  got=$(printf '%s' "$issues" | nightly_rank_ideas "hold wontfix" 120 "3" "消え 削除" | tr '\n' ' ')
+  assert_eq "5 10 9 6 " "$got" "autopick: 深刻度+再現 → 優先語 → 古い順。hold・薄い本文・着手済み・列にあるものは除く"
+
+  prs='[
+    {"number":1,"state":"CLOSED","headRefName":"agent/issue-3-20260907_020009","title":"x"},
+    {"number":2,"state":"OPEN","headRefName":"fix/data-loss","title":"fix: データ消失を防ぐ (#41, #44)"},
+    {"number":3,"state":"MERGED","headRefName":"fix/old","title":"fix #9"}
+  ]'
+  assert_eq "3 41 44" "$(printf '%s' "$prs" | nightly_attempted_issues)" \
+    "autopick: エージェントが一度 PR を作った Issue と、開いた PR が触れている Issue を除く"
+
+  ledger=$(mktemp)
+  now=$(date +%s)
+  printf '%s\t%s\t%s\n' "$((now - 90000))" o/r 1 "$((now - 100))" o/r 2 "$((now - 50))" o/r 3 "$((now - 50))" o/other 4 > "$ledger"
+  assert_eq "2" "$(nightly_ledger_count "$ledger" o/r 86400)" "autopick: 台帳は直近24時間・リポジトリごとに数える"
+  assert_eq "0" "$(nightly_ledger_count "$ledger.none" o/r 86400)" "autopick: 台帳が無ければ 0"
+  rm -f "$ledger"
+
+  digest=$(jq -n '[
+    {number: 1, title: "ok", url: "u1", isDraft: false, labels: [], createdAt: "2026-12-06T01:00:00Z", headRefName: "agent/issue-1-x", statusCheckRollup: [{conclusion: "SUCCESS"}]},
+    {number: 2, title: "ng", url: "u2", isDraft: false, labels: [], createdAt: "2026-12-06T02:00:00Z", headRefName: "agent/issue-2-x", statusCheckRollup: [{conclusion: "FAILURE"}]},
+    {number: 3, title: "rv", url: "u3", isDraft: true,  labels: [{name: "review-pending"}], createdAt: "2026-12-06T03:00:00Z", headRefName: "agent/issue-3-x", statusCheckRollup: []},
+    {number: 4, title: "fd", url: "u4", isDraft: false, labels: [{name: "review-findings"}], createdAt: "2026-12-06T04:00:00Z", headRefName: "agent/issue-4-x", statusCheckRollup: [{conclusion: "SUCCESS"}]},
+    {number: 6, title: "dev", url: "u6", isDraft: true, labels: [{name: "needs-device-check"}], createdAt: "2026-12-06T05:00:00Z", headRefName: "agent/issue-6-x", statusCheckRollup: [{conclusion: "SUCCESS"}]},
+    {number: 5, title: "human", url: "u5", isDraft: false, labels: [], createdAt: "2026-12-06T04:00:00Z", headRefName: "fix/x", statusCheckRollup: []}
+  ]')
+  got=$(printf '%s' "$digest" | digest_classify | cut -f2 | tr '\n' ' ')
+  assert_eq "#2 ng #4 fd #6 dev #1 ok #3 rv " "$got" "digest: 詰まり → 指摘あり → 実機確認待ち → マージ判断待ち → レビュー中の順。人の PR は出さない"
+fi
+
+# ---- nightly の周回 (外部コマンドはすべて偽物) ------------------------------
+group "nightly — 使用量を見ながら周回し、idea から補充する"
+if should_run "nightly-loop"; then
+  t=$(mktemp -d)
+  mkdir -p "$t/bin" "$t/h/nightly" "$t/home" "$t/repos/repo"
+  git -C "$t/repos/repo" init -q 2>/dev/null
+  # 偽の claude: 呼ばれるたびに 5時間枠が 20% → 50% → 95% と増える
+  cat > "$t/bin/claude" <<'STUB'
+#!/bin/bash
+n=$(( $(cat "$STUB_DIR/claude.n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB_DIR/claude.n"
+case $n in 1) u=0.2 ;; 2) u=0.5 ;; *) u=0.95 ;; esac
+echo '{"type":"system","subtype":"init"}'
+echo "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"rateLimitType\":\"five_hour\",\"utilization\":$u,\"resetsAt\":$(( $(date +%s) + 3600 ))}}"
+STUB
+  cat > "$t/bin/spawn-agents" <<'STUB'
+#!/bin/bash
+echo "spawn-agents $*" >> "$STUB_DIR/spawn.log"
+for a in "$@"; do case "$a" in [0-9][0-9]*) echo "HARNESS_EVENT:agent_done issue=$a" ;; esac; done
+STUB
+  cat > "$t/bin/curl" <<'STUB'
+#!/bin/bash
+exit 0
+STUB
+  cat > "$t/bin/gh" <<'STUB'
+#!/bin/bash
+q="$STUB_DIR/queued"; touch "$q"
+case "$*" in
+  "auth status"*) exit 0 ;;
+  *"api graphql"*) echo '{}' ;;
+  *"contents/.github/workflows/auto-merge.yml"*) exit 1 ;;
+  *"issue list"*"--label automation"*)
+    jq -R -s -c '[split("\n")[] | select(length > 0) | {number: tonumber, title: "t"}]' "$q" ;;
+  *"issue list"*"--label idea"*)
+    b=$(printf 'x%.0s' $(seq 1 130))
+    jq -n -c --arg b "$b" --arg q "$(tr '\n' ' ' < "$q")" '($q | split(" ") | map(select(length > 0) | tonumber)) as $qn
+      | [range(11; 17) | . as $n | {number: $n, title: "idea \($n)", body: $b,
+          labels: ([{name: "idea"}] + (if ($qn | index($n)) then [{name: "automation"}] else [] end))}]' ;;
+  *"pr list"*) echo '[]' ;;
+  *"issue edit"*"--add-label"*) echo "$3" >> "$q" ;;
+  *"issue comment"*) exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+  chmod +x "$t/bin/"*
+  cat > "$t/h/nightly/config.sh" <<CFG
+REPOS="o/repo"
+REPOS_DIR="$t/repos"
+MAX_ISSUES_PER_REPO=2
+MAX_PARALLEL=1
+MODEL=test-model
+NIGHT_START=0
+NIGHT_END=24
+NIGHT_MAX_ROUNDS=5
+USAGE_AWARE=true
+USAGE_SNAPSHOT_FILE="$t/none.json"
+AUTO_PICK_MAX_PER_DAY=4
+CFG
+  out=$(STUB_DIR="$t" HOME="$t/home" CLAUDE_HARNESS_DIR="$t/h" \
+        PATH="$t/bin:$PATH" bash "$ROOT/nightly/nightly-run.sh" 2>&1)
+  rc=$?
+  assert_eq "0" "$rc" "nightly-loop: 終了コード 0"
+  assert_eq "2" "$(grep -c . "$t/spawn.log" 2>/dev/null)" "nightly-loop: 2周で spawn-agents を2回呼ぶ"
+  assert_eq "spawn-agents --pr -j 1 --model test-model 11 12|spawn-agents --pr -j 1 --model test-model 13 14" \
+    "$(paste -sd '|' "$t/spawn.log" 2>/dev/null)" "nightly-loop: 同じ Issue を2度渡さず、idea から順に補充する"
+  assert_eq "4" "$(grep -c . "$t/h/nightly/autopick.tsv" 2>/dev/null)" "nightly-loop: 24時間の上限 4 件まで自動で選ぶ"
+  case "$out" in
+    *"止めた理由: five_hour=95%>=90%"*) ok "nightly-loop: 5時間枠が上限に来たら3周目を始めない" ;;
+    *) ng "nightly-loop: 5時間枠が上限に来たら3周目を始めない"$'\n'"$(printf '%s' "$out" | tail -25)" ;;
+  esac
+  if [ -f "$t/h/usage/latest.json" ]; then ok "nightly-loop: 使用量を latest.json に残す"; else ng "nightly-loop: 使用量を latest.json に残す"; fi
+  if [ -d "$t/h/nightly/.lock" ]; then ng "nightly-loop: 終了時にロックを外す"; else ok "nightly-loop: 終了時にロックを外す"; fi
+
+  # 使用量を見ない (既定) なら従来どおり1周で、idea には触らない
+  rm -f "$t/spawn.log" "$t/queued" "$t/h/nightly/autopick.tsv" "$t/claude.n"
+  echo 7 > "$t/queued"
+  printf 'REPOS="o/repo"\nREPOS_DIR="%s/repos"\nMAX_ISSUES_PER_REPO=2\n' "$t" > "$t/h/nightly/config.sh"
+  STUB_DIR="$t" HOME="$t/home" CLAUDE_HARNESS_DIR="$t/h" \
+    PATH="$t/bin:$PATH" bash "$ROOT/nightly/nightly-run.sh" >/dev/null 2>&1
+  assert_eq "spawn-agents --pr -j 2 --model claude-opus-5 7" "$(cat "$t/spawn.log" 2>/dev/null)" \
+    "nightly-loop: 既定の設定では従来と同じ1周だけ"
+  if [ -f "$t/claude.n" ]; then ng "nightly-loop: 既定では使用量を問い合わせない"; else ok "nightly-loop: 既定では使用量を問い合わせない"; fi
+  rm -rf "$t"
 fi
 
 # ---- 構文チェック --------------------------------------------------------
