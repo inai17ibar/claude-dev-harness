@@ -19,7 +19,7 @@ HARNESS_ROOT=$(cd -P "$(dirname "$_harness_self")/.." && pwd)
 . "$HARNESS_ROOT/lib/common.sh"
 
 AGENTS_DIR="$HOME/Library/LaunchAgents"
-JOBS="nightly weekly-audit"
+JOBS="nightly weekly-audit morning-digest"
 DRY_RUN=false
 UNINSTALL=false
 
@@ -34,8 +34,10 @@ while [ $# -gt 0 ]; do
       --uninstall ジョブを停止して plist を削除する
 
 登録されるジョブ:
-  com.harness.nightly        2:00 と 8〜22時の偶数時。automation ラベルの Issue を実装
-  com.harness.weekly-audit   土 7:00。idea ラベルの Issue を起票するだけ
+  com.harness.nightly         0〜22時の偶数時。automation ラベルの Issue を実装
+                              (夜は使用量を見ながら周回し、設定しだいで idea から自動で選ぶ)
+  com.harness.weekly-audit    水・土 7:00。idea ラベルの Issue を起票するだけ
+  com.harness.morning-digest  7:30。夜のうちに立った PR を1通にまとめて知らせる (読むだけ)
 
 設定は \$CLAUDE_HARNESS_DIR/nightly/config.sh (サンプル: nightly/config.example.sh)。
 モデルや SLACK_WEBHOOK_URL は plist に焼かず、config.sh か

@@ -109,7 +109,7 @@ SLACK_WEBHOOK_URL     # Slack通知先 (任意)
 
 1. 思いつきを `idea` ラベルでIssue化（/idea スキル、または土曜7:00の週次監査ジョブが自動起票）
 2. やるものに `automation` ラベルを付ける（=発注。GitHubアプリから10秒）
-3. Mac miniの launchd ジョブが 2:00 と 8〜22時の偶数時に `spawn-agents --pr` で実装しPR作成
+3. Mac miniの launchd ジョブが 0〜22時の偶数時 (夜は使用量を見ながら周回)に `spawn-agents --pr` で実装しPR作成
    （自動マージはリポジトリ設定で不許可のため --pr 運用。PR本文の Closes #N でマージ時にIssueも閉じる）
 4. 朝（または次の偶数時以降）PRをレビューして1クリックでマージ
 5. `worktree-clean` で後片付け（任意）
