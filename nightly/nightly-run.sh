@@ -298,7 +298,7 @@ auto_pick() {
   attempted="$(printf '%s' "$prs" | nightly_attempted_issues) $(printf '%s\n' $HANDLED | sed -n "s|^$repo#||p" | tr '\n' ' ')"
   picks=$(gh issue list --repo "$repo" --state open --label idea --limit 200 \
       --json number,title,body,labels 2>/dev/null \
-    | nightly_rank_ideas "$AUTO_PICK_EXCLUDE_LABELS" "$AUTO_PICK_MIN_BODY" "$attempted" "$AUTO_PICK_BOOST_WORDS" \
+    | nightly_rank_ideas "$AUTO_PICK_EXCLUDE_LABELS" "$AUTO_PICK_MIN_BODY" "$attempted" "$AUTO_PICK_BOOST_WORDS" "$LABEL_FILTER" \
     | head -n "$room")
   for num in $picks; do
     if $DRY_RUN; then

@@ -2,29 +2,29 @@
 # nightly.sh — nightly-run.sh が使う、副作用のない関数 (テストから直接呼ぶ)。
 # /bin/bash 3.2 で動くこと。
 
-# nightly_rank_ideas <除外ラベル(空白区切り)> <本文の最低字数> <除外Issue番号(空白区切り)> <優先語(空白区切り)>
+# nightly_rank_ideas <除外ラベル(空白区切り)> <本文の最低字数> <除外Issue番号(空白区切り)> <優先語(空白区切り)> [キューのラベル(既定 automation)]
 #   標準入力: gh issue list --json number,title,body,labels の配列
 #   標準出力: 夜間に自動で選んでよい Issue 番号を、優先度の高い順に1行ずつ
 #
 #   選ばないもの:
-#     - 既に automation が付いている (もう列に並んでいる)
+#     - 既にキューのラベル (LABEL_FILTER、既定 automation) が付いている (もう列に並んでいる)
 #     - 除外ラベル (hold など、人が「流さない」と決めたもの) が付いている
 #     - 本文が薄い (エージェントは本文だけを仕様として読む)
 #     - 除外番号 (エージェントの PR を一度でも作ったもの、開いた PR が触れているもの)
 #   優先度: 深刻度 (high 30 / mid 20 / なし 15 / low 10) + 再現済み 10 + タイトルに優先語 5。
 #   同点なら古い Issue (番号が小さい) から。
 nightly_rank_ideas() {
-  local exclude_labels="$1" min_body="$2" exclude_nums="$3" words="$4"
+  local exclude_labels="$1" min_body="$2" exclude_nums="$3" words="$4" queue="${5:-automation}"
   jq -r \
     --arg ex "$exclude_labels" --argjson min "${min_body:-0}" \
-    --arg skip "$exclude_nums" --arg words "$words" '
+    --arg skip "$exclude_nums" --arg words "$words" --arg queue "$queue" '
     ($ex | split(" ") | map(select(length > 0))) as $exl
     | ($skip | split(" ") | map(select(length > 0) | tonumber)) as $skipn
     | ($words | split(" ") | map(select(length > 0))) as $wl
     | [ .[]
         | . as $i
         | ([.labels[]?.name]) as $ls
-        | select(($ls | index("automation")) | not)
+        | select(($ls | index($queue)) | not)
         | select([$exl[] as $e | $ls | index($e)] | all(. == null))
         | select((.body // "" | length) >= $min)
         | select(($skipn | index($i.number)) | not)

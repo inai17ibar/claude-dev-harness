@@ -682,6 +682,12 @@ if should_run "autopick"; then
   ]')
   got=$(printf '%s' "$issues" | nightly_rank_ideas "hold wontfix" 120 "3" "消え 削除" | tr '\n' ' ')
   assert_eq "5 10 9 6 " "$got" "autopick: 深刻度+再現 → 優先語 → 古い順。hold・薄い本文・着手済み・列にあるものは除く"
+  issues2=$(jq -n --arg b "$body" '[
+    {number: 1, title: "a", body: $b, labels: [{name: "idea"}, {name: "queue-x"}]},
+    {number: 2, title: "b", body: $b, labels: [{name: "idea"}, {name: "automation"}]}
+  ]')
+  got=$(printf '%s' "$issues2" | nightly_rank_ideas "" 120 "" "" queue-x | tr '\n' ' ')
+  assert_eq "2 " "$got" "autopick: LABEL_FILTER を変えたときは、そのラベルが付いた Issue を列にあるものとして除く"
 
   prs='[
     {"number":1,"state":"CLOSED","headRefName":"agent/issue-3-20260907_020009","title":"x"},
