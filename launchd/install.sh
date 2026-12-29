@@ -19,7 +19,7 @@ HARNESS_ROOT=$(cd -P "$(dirname "$_harness_self")/.." && pwd)
 . "$HARNESS_ROOT/lib/common.sh"
 
 AGENTS_DIR="$HOME/Library/LaunchAgents"
-JOBS="nightly weekly-audit morning-digest"
+JOBS="nightly weekly-audit morning-digest dashboard"
 DRY_RUN=false
 UNINSTALL=false
 
@@ -38,6 +38,8 @@ while [ $# -gt 0 ]; do
                               (夜は使用量を見ながら周回し、設定しだいで idea から自動で選ぶ)
   com.harness.weekly-audit    水・土 7:00。idea ラベルの Issue を起票するだけ
   com.harness.morning-digest  7:30。夜のうちに立った PR を1通にまとめて知らせる (読むだけ)
+  com.harness.dashboard       常駐。ダッシュボードとレビュー画面を 127.0.0.1 に出す。
+                              Tailscale で公開: tailscale serve --bg --https=443 http://127.0.0.1:<PORT>
 
 設定は \$CLAUDE_HARNESS_DIR/nightly/config.sh (サンプル: nightly/config.example.sh)。
 モデルや SLACK_WEBHOOK_URL は plist に焼かず、config.sh か

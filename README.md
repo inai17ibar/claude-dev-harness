@@ -330,6 +330,28 @@ harness-collect-metrics | jq .summary
 対象リポジトリは `$CLAUDE_HARNESS_DIR/repos.txt`（1行1つ）→ nightly の `config.sh` の
 `REPOS` → カレントリポジトリ、の順に決まります。
 
+#### MacBook や iPhone から開く（Tailscale）
+
+常時稼働マシンで常駐させ、`tailscale serve` で tailnet の中にだけ HTTPS で出します。
+
+```bash
+echo 'export HARNESS_DASHBOARD_PORT=8766' >> ~/.claude-harness/env.sh   # 8765 が空いていれば不要
+launchd/install.sh                                                     # com.harness.dashboard も登録される
+tailscale serve --bg --https=443 http://127.0.0.1:8766
+```
+
+`https://<マシン名>.<tailnet>.ts.net/` と `/review` を、MacBook のブラウザや iPhone の
+Safari（Tailscale アプリを入れた状態）で開けます。iPhone では共有メニューから
+「ホーム画面に追加」しておくとアプリのように開けます。
+
+**開けるのは、そのマシンの持ち主の Tailscale アカウントの端末だけです。**
+サーバーは 127.0.0.1 にしか bind せず、外から届くのは `tailscale serve` が中継したものだけです。
+中継には端末の持ち主（`Tailscale-User-Login`）が付くので、それが持ち主と一致しないもの
+（tailnet を共有している他人、タグ付きの端末）は 403 にします。知らないホスト名で
+届いたもの（DNS リバインディング）も弾きます。名前と持ち主は起動時に `tailscale status` から
+取るので設定は要りません。変えたいときは `env.sh` に `HARNESS_DASHBOARD_HOSTS` /
+`HARNESS_DASHBOARD_LOGINS`（空白区切り）を書きます。
+
 **画面から GitHub を書き換えられるので、守りを2枚かけています。**
 サーバーは `127.0.0.1` にしか bind せず、書き込み API は起動ごとに生成する
 トークンを要求します（同じ localhost で開いている別のページから勝手に叩かれないため）。
