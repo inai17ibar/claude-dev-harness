@@ -880,6 +880,23 @@ CFG
   assert_eq "spawn-agents --pr -j 2 --model claude-opus-5 7" "$(cat "$t/spawn.log" 2>/dev/null)" \
     "nightly-loop: 既定の設定では従来と同じ1周だけ"
   if [ -f "$t/claude.n" ]; then ng "nightly-loop: 既定では使用量を問い合わせない"; else ok "nightly-loop: 既定では使用量を問い合わせない"; fi
+
+  # 3回連続失敗で止める仕組みに、ログイン切れの中止を数えない。
+  # 数えると、ログインし直しても止まったままになる (2026-12-30 06:03)
+  run_after() {  # run_after <過去3回のログの中身>
+    rm -rf "$t/h/nightly/logs" "$t/spawn.log" "$t/queued"
+    mkdir -p "$t/h/nightly/logs"
+    for i in 1 2 3; do printf '%b\n' "$1" > "$t/h/nightly/logs/run-2000010${i}_000000.log"; done
+    echo 7 > "$t/queued"
+    STUB_DIR="$t" HOME="$t/home" CLAUDE_HARNESS_DIR="$t/h" \
+      PATH="$t/bin:$PATH" bash "$ROOT/nightly/nightly-run.sh" >/dev/null 2>&1
+    grep -c . "$t/spawn.log" 2>/dev/null || echo 0
+  }
+  assert_eq "1" "$(run_after '[x] ❌ claude のログインが切れています (Failed to authenticate)\nFINAL_STATUS=failed')" \
+    "nightly-loop: ログイン切れの中止が3回続いても、ログインが戻れば再開する"
+  assert_eq "0" "$(run_after '[x] ❌ 何かの失敗\nFINAL_STATUS=failed')" \
+    "nightly-loop: ふつうの失敗が3回続いたら止める"
+  unset -f run_after
   rm -rf "$t"
 fi
 

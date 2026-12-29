@@ -225,7 +225,9 @@ if auth_reason=$(harness_claude_failure_reason "$AUTH_LOG"); then
       notify "🔐 Nightly中止: claude のログインが切れています。Mac mini の画面のターミナルで claude を起動して /login してください (SSH からだとキーチェーンが更新されません)" high
       date '+%Y-%m-%d %H:%M:%S' > "$AUTH_MARK"
     fi
-    echo "FINAL_STATUS=failed" >> "$RUN_LOG"
+    # failed にしない。下の「3回連続失敗で停止」に数えると、ログインし直しても
+    # 止まったままになる (2026-12-30 06:03 に実際そうなった)。ログイン切れは上で知らせている
+    echo "FINAL_STATUS=auth_failed" >> "$RUN_LOG"
     exit 5
   fi
   log "⏸️  claude の使用量が上限に達しています。今回は見送ります"
@@ -249,11 +251,15 @@ if [ "$REPO_COUNT" -eq 0 ]; then
   exit 6
 fi
 
-# 直近3回が連続失敗なら手動確認まで止める
+# 直近3回が連続失敗なら手動確認まで止める。
+# ログイン切れの失敗は数えない。原因がはっきりしていて別に知らせており、
+# ログインし直せばそのまま再開してほしい (auth_failed を入れる前のログも同じ扱いにする)
 fail_count=0
 for f in $(ls -t "$NIGHTLY_LOG_DIR"/run-*.log 2>/dev/null | head -4); do
   [ "$f" = "$RUN_LOG" ] && continue
-  grep -q "^FINAL_STATUS=failed" "$f" 2>/dev/null && fail_count=$((fail_count + 1))
+  grep -q "^FINAL_STATUS=failed" "$f" 2>/dev/null || continue
+  grep -q "claude のログインが切れています" "$f" 2>/dev/null && continue
+  fail_count=$((fail_count + 1))
 done
 if [ "$fail_count" -ge 3 ]; then
   log "❌ 直近3回連続失敗。手動確認まで停止します"
