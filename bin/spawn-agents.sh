@@ -711,7 +711,7 @@ review_agent() {
 }
 
 run_one() {
-  local issue=$1 issue_json title worktree log_file prompt_file rc
+  local issue=$1 issue_json title worktree log_file prompt_file rc reason
 
   if ! $FORCE && has_open_pr "$issue"; then
     if [ "$OPEN_PR_STATE" = "stuck" ]; then
@@ -748,6 +748,16 @@ run_one() {
     harness_log "⏱️  Issue #${issue}: ${AGENT_TIMEOUT}s でタイムアウト、打ち切りました"
     printf 'AGENT_TIMEOUT:%s\n' "$issue" >> "$log_file"
     emit agent_timeout "issue=$issue"
+  elif [ "$(git -C "$worktree" rev-list --count HEAD "^$(base_ref)" 2>/dev/null || echo 0)" = "0" ] \
+      && reason=$(harness_claude_failure_reason "$log_file"); then
+    # 仕事を始める前に落ちている。「完了・コミット無し」として流すと気づけない
+    printf 'AGENT_FAILED:%s:%s\n' "$issue" "$reason" >> "$log_file"
+    case "$reason" in
+      auth)  harness_log "❌ Issue #${issue}: claude のログインが切れています (claude を起動して /login)" ;;
+      limit) harness_log "❌ Issue #${issue}: claude の使用量の上限に達しました" ;;
+    esac
+    emit failed "issue=$issue" "stage=agent" "reason=$reason"
+    return 1
   else
     printf 'AGENT_DONE:%s\n' "$issue" >> "$log_file"
     harness_log "✅ Issue #${issue} エージェント完了"
