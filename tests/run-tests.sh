@@ -472,6 +472,49 @@ if should_run "retry"; then
   rm -f "$cnt"
 fi
 
+# ---- claude が仕事を始める前に落ちたか -----------------------------------
+group "claude の失敗判定 — ログイン切れ・使用量上限"
+# 2026-12-08 から3週間、ログイン切れの claude が終了コード 0 で返り、
+# 全実行が「完了・コミット無し」で空振りしていた。
+if should_run "claude-failure"; then
+  # shellcheck disable=SC1090
+  . "$ROOT/lib/common.sh"
+  cf=$(mktemp -d)
+  printf 'Failed to authenticate: OAuth session expired and could not be refreshed\nAGENT_DONE:81\n' > "$cf/auth.log"
+  printf 'Claude AI usage limit reached|1767060000\n' > "$cf/limit.log"
+  printf "You've hit your limit · resets 3pm (Asia/Tokyo)\n" > "$cf/limit2.log"
+  printf '実装しました。\nテストを追加しました。\nAGENT_DONE:5\n' > "$cf/ok.log"
+  # レート制限の Issue を直したエージェントの出力。語が出てきても失敗ではない
+  printf '## 変更\n- 429 を受けたら rate_limit_error として扱う\n- 再試行の間隔を延ばす\n- テストを追加\n\nCOMPLETED: Issue #12\n' > "$cf/long.log"
+  : > "$cf/empty.log"
+
+  assert_eq "auth"  "$(harness_claude_failure_reason "$cf/auth.log")"  "ログイン切れを auth と判定する"
+  assert_eq "limit" "$(harness_claude_failure_reason "$cf/limit.log")" "使用量上限を limit と判定する"
+  assert_eq "limit" "$(harness_claude_failure_reason "$cf/limit2.log")" "新しい書式の使用量上限も limit"
+  assert_eq ""      "$(harness_claude_failure_reason "$cf/ok.log")"    "普通の完了は失敗にしない"
+  assert_eq ""      "$(harness_claude_failure_reason "$cf/long.log")"  "仕事をした長い出力に語が出ても失敗にしない"
+  assert_eq ""      "$(harness_claude_failure_reason "$cf/empty.log")" "空のログは判定しない"
+  assert_eq ""      "$(harness_claude_failure_reason "$cf/none.log")"  "ログが無くても落ちない"
+  rm -rf "$cf"
+
+  # nightly は実行前に確かめ、エージェントは理由つきで失敗を出す。どちらかが消えたら気づけるように
+  if grep -q 'harness_claude_failure_reason "$AUTH_LOG"' "$ROOT/nightly/nightly-run.sh"; then
+    ok "nightly が実行前に claude のログインを確かめる"
+  else
+    ng "nightly の実行前のログイン確認が見つからない"
+  fi
+  if grep -q 'emit failed "issue=$issue" "stage=agent" "reason=$reason"' "$ROOT/bin/spawn-agents.sh"; then
+    ok "spawn-agents が仕事前の失敗を理由つきの failed にする"
+  else
+    ng "spawn-agents の仕事前の失敗の扱いが見つからない"
+  fi
+  if grep -q '\^HARNESS_EVENT:failed .\*reason=auth' "$ROOT/nightly/nightly-run.sh"; then
+    ok "nightly がログイン切れの失敗を通知の文面に出す"
+  else
+    ng "nightly の reason=auth の集計が見つからない"
+  fi
+fi
+
 # ---- ダッシュボードを開いてよい相手 ---------------------------------------
 group "harness-dashboard — Tailscale 経由で開いてよい相手"
 # 127.0.0.1 にしか bind しないので、外から届くのは tailscale serve の中継だけ。
@@ -761,8 +804,10 @@ if should_run "nightly-loop"; then
   mkdir -p "$t/bin" "$t/h/nightly" "$t/home" "$t/repos/repo"
   git -C "$t/repos/repo" init -q 2>/dev/null
   # 偽の claude: 呼ばれるたびに 5時間枠が 20% → 50% → 95% と増える
+  # 実行前のログイン確認 (stream-json を使わない1往復) は数えずに OK を返す
   cat > "$t/bin/claude" <<'STUB'
 #!/bin/bash
+case "$*" in *stream-json*) ;; *) echo OK; exit 0 ;; esac
 n=$(( $(cat "$STUB_DIR/claude.n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB_DIR/claude.n"
 case $n in 1) u=0.2 ;; 2) u=0.5 ;; *) u=0.95 ;; esac
 echo '{"type":"system","subtype":"init"}'

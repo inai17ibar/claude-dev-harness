@@ -159,3 +159,26 @@ harness_retry() {
     sleep "$delay"
   done
 }
+
+# harness_claude_failure_reason <ログ> — claude が仕事を始める前に失敗したかを判定する。
+#   auth  = ログインが切れている (claude auth status は「ログイン済み」と答えることがある)
+#   limit = プランの使用量の上限に達した
+#   どちらでもなければ何も出さず 1。
+# claude はこれらを出しても終了コード 0 で返ることがあり、エージェントは
+# 「完了・コミット無し」に見える。2026-12-08 から3週間、全実行がこれで空振りしていた。
+#
+# 失敗時の claude は1〜2行しか出さない。長い出力はエージェントが仕事をした結果で、
+# 本文に「rate_limit_error」などが出てくることもある (レート制限の Issue など) ので見ない。
+harness_claude_failure_reason() {
+  local f="$1" lines
+  [ -f "$f" ] || return 1
+  lines=$(grep -cvE '^[[:space:]]*$|^AGENT_(DONE|TIMEOUT|FAILED):' "$f")
+  [ "${lines:-0}" -le 3 ] || return 1
+  if grep -qiE 'Failed to authenticate|OAuth session expired|OAuth token has expired|Invalid API key|Please run /login|authentication_error' "$f"; then
+    echo auth
+  elif grep -qiE 'usage limit reached|hit your limit|rate_limit_error' "$f"; then
+    echo limit
+  else
+    return 1
+  fi
+}

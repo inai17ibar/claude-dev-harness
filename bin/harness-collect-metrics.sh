@@ -36,7 +36,10 @@ if [ -d "$LOG_DIR" ]; then
   while IFS= read -r log_file; do
     [ -f "$log_file" ] || continue
     total_runs=$((total_runs + 1))
-    if grep -q "AGENT_DONE:" "$log_file" 2>/dev/null; then
+    # 認証切れなどで仕事を始める前に落ちたものは、AGENT_DONE があっても失敗に数える
+    # (2026-12 以前の spawn-agents は、それも AGENT_DONE で終えていた)
+    if grep -q "AGENT_DONE:" "$log_file" 2>/dev/null \
+        && ! harness_claude_failure_reason "$log_file" >/dev/null; then
       success_runs=$((success_runs + 1))
     else
       failed_runs=$((failed_runs + 1))
@@ -85,7 +88,8 @@ if [ -d "$LOG_DIR" ]; then
     sort -rn | head -10 | while read -r mtime path; do
       issue=$(basename "$path" | grep -oE 'issue-[0-9]+' | grep -oE '[0-9]+' | head -1)
       status="failed"
-      grep -q "AGENT_DONE:" "$path" 2>/dev/null && status="success"
+      grep -q "AGENT_DONE:" "$path" 2>/dev/null \
+        && ! harness_claude_failure_reason "$path" >/dev/null && status="success"
       size=$(file_size "$path")
       ts=$(epoch_to_iso "$mtime")
       printf '{"issue":%s,"status":"%s","size":%s,"timestamp":"%s"}\n' \

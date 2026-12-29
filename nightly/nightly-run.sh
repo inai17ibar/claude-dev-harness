@@ -113,6 +113,8 @@ WEEK_CAP=95
 WEEK_PACE_MARGIN=15
 # 使用量の問い合わせに使うモデル (1往復だけ)
 USAGE_PROBE_MODEL="haiku"
+# 実行前に claude のログインを確かめる1往復に使うモデル
+AUTH_CHECK_MODEL="haiku"
 # ステータスラインのスナップショットがこの秒数以内なら問い合わせを省く
 USAGE_SNAPSHOT_FILE="$HOME/.claude/stream-deck-usage.json"
 USAGE_SNAPSHOT_MAX_AGE=600
@@ -198,6 +200,49 @@ if ! gh auth status >/dev/null 2>&1; then
   exit 5
 fi
 log "  ✅ gh 認証OK"
+
+# claude のログインを実際の1往復で確かめる。claude auth status は、トークンの期限が
+# 切れて更新できない状態でも「ログイン済み」と答える。しかもエージェントはその状態で
+# 終了コード 0 を返すので、2026-12-08 から3週間、全実行が「完了・コミット無し」で
+# 空振りしていた。launchd のジョブはキーチェーンを、SSH の claude はファイルを読むので、
+# SSH で動くことを確かめても当てにならない。このジョブの中で確かめる。
+claude_auth_probe() {
+  local dir
+  dir=$(mktemp -d)
+  ( cd "$dir" && claude -p --model "$AUTH_CHECK_MODEL" --no-session-persistence \
+      "Reply with just OK" < /dev/null )
+  rmdir "$dir" 2>/dev/null || true
+}
+AUTH_LOG="$NIGHTLY_DIR/last-auth-check.log"
+AUTH_MARK="$NIGHTLY_DIR/.claude-auth-failed"
+harness_run_with_timeout 120 claude_auth_probe > "$AUTH_LOG" 2>&1
+auth_rc=$?
+if auth_reason=$(harness_claude_failure_reason "$AUTH_LOG"); then
+  if [ "$auth_reason" = "auth" ]; then
+    log "❌ claude のログインが切れています ($(head -1 "$AUTH_LOG"))"
+    # 2時間おきに走るので、同じ切れ方では1回だけ鳴らす。直ったら印を消す
+    if [ ! -f "$AUTH_MARK" ]; then
+      notify "🔐 Nightly中止: claude のログインが切れています。Mac mini の画面のターミナルで claude を起動して /login してください (SSH からだとキーチェーンが更新されません)" high
+      date '+%Y-%m-%d %H:%M:%S' > "$AUTH_MARK"
+    fi
+    echo "FINAL_STATUS=failed" >> "$RUN_LOG"
+    exit 5
+  fi
+  log "⏸️  claude の使用量が上限に達しています。今回は見送ります"
+  echo "FINAL_STATUS=no_work" >> "$RUN_LOG"
+  exit 0
+fi
+if [ -f "$AUTH_MARK" ]; then
+  rm -f "$AUTH_MARK"
+  notify "✅ claude のログインが戻りました。Nightly を再開します"
+fi
+if [ "$auth_rc" -eq 0 ]; then
+  log "  ✅ claude 認証OK"
+else
+  # 認証以外の理由 (モデル名の変更など) で確認だけ失敗したときは止めない。
+  # エージェント側でも同じ判定をして、失敗として数える
+  log "  ⚠️  claude の確認が終了コード ${auth_rc} で終わった (認証切れではない)。続行します: $(tail -1 "$AUTH_LOG")"
+fi
 
 if [ "$REPO_COUNT" -eq 0 ]; then
   log "❌ REPOS が未設定です ($CONFIG_FILE を編集してください)"
@@ -553,12 +598,20 @@ ${held_list}
 "
 [ "$failed" -gt 0 ] && notify_lines="${notify_lines}❌ 失敗 ${failed} 件
 "
+# 仕事を始める前に落ちた失敗は、直し方が決まっているので理由ごと知らせる
+failed_auth=$(count_matching "^HARNESS_EVENT:failed .*reason=auth")
+failed_limit=$(count_matching "^HARNESS_EVENT:failed .*reason=limit")
+[ "$failed_auth" -gt 0 ] && notify_lines="${notify_lines}🔐 うち ${failed_auth} 件は claude のログイン切れ。Mac mini の画面のターミナルで claude → /login
+"
+[ "$failed_limit" -gt 0 ] && notify_lines="${notify_lines}⏸️ うち ${failed_limit} 件は claude の使用量の上限
+"
 
 if [ -n "$notify_lines" ]; then
   log ""
   log "📨 通知送信 (要対応あり)"
   prio="default"
   [ "$stuck_new" -gt 0 ] && prio="high"
+  [ "$failed_auth" -gt 0 ] && prio="high"
   notify "$notify_lines
 ログ: $RUN_LOG" "$prio"
 else
