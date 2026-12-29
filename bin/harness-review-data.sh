@@ -61,6 +61,11 @@ case "${REPOS_ONLY:-}" in
   1) printf '%s\n' $repos; exit 0 ;;
 esac
 
+# gh が無いと一覧が空になり、画面では「要対応なし」と見分けがつかない。
+# 黙って空を返さず、理由を出して失敗する (画面にはエラーとして出る)。
+harness_require gh
+harness_require jq
+
 now=$(date +%s)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

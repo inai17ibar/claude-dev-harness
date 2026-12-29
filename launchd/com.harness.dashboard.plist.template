@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.harness.dashboard</string>
+  <!-- ポートは env.sh の HARNESS_DASHBOARD_PORT。plist には焼かない -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-l</string>
+    <string>__HARNESS_ROOT__/bin/harness-dashboard.sh</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>__HOME__</string>
+    <key>PATH</key><string>__BIN_DIR__:__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin</string>
+    <key>CLAUDE_HARNESS_DIR</key><string>__HARNESS_DIR__</string>
+  </dict>
+  <key>WorkingDirectory</key><string>__HOME__</string>
+  <key>ProcessType</key><string>Background</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <!-- ポートが埋まっているなどで起動に失敗し続けても、1分に1回までしか試さない -->
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>StandardOutPath</key><string>__HARNESS_DIR__/dashboard-launchd-stdout.log</string>
+  <key>StandardErrorPath</key><string>__HARNESS_DIR__/dashboard-launchd-stderr.log</string>
+</dict>
+</plist>

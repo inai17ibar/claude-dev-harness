@@ -472,6 +472,44 @@ if should_run "retry"; then
   rm -f "$cnt"
 fi
 
+# ---- ダッシュボードを開いてよい相手 ---------------------------------------
+group "harness-dashboard — Tailscale 経由で開いてよい相手"
+# 127.0.0.1 にしか bind しないので、外から届くのは tailscale serve の中継だけ。
+# 中継には Host に tailnet の名前、Tailscale-User-Login に端末の持ち主が入る。
+# 本物のサーバーを立てて、ヘッダーを変えたリクエストで確かめる。
+if should_run "dashboard-access"; then
+  dash_home=$(mktemp -d)
+  echo "o/r" > "$dash_home/repos.txt"
+  dash_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  CLAUDE_HARNESS_DIR="$dash_home" HARNESS_DASHBOARD_DIR="$dash_home/dashboard" \
+    HARNESS_DASHBOARD_HOSTS="mini.example.ts.net" HARNESS_DASHBOARD_LOGINS="me@example.com" \
+    "$ROOT/bin/harness-dashboard.sh" "$dash_port" >"$dash_home/out.log" 2>&1 &
+  dash_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -o /dev/null "http://127.0.0.1:$dash_port/" 2>/dev/null && break
+    sleep 0.5
+  done
+  code() {  # code <Host> [login] [path]
+    curl -s -o /dev/null -w '%{http_code}' -H "Host: $1" \
+      ${2:+-H "Tailscale-User-Login: $2"} "http://127.0.0.1:$dash_port${3:-/}"
+  }
+  assert_eq "200" "$(code "localhost:$dash_port")" "Mac mini 本体 (localhost) からは開ける"
+  assert_eq "200" "$(code "127.0.0.1:$dash_port")" "127.0.0.1 でも開ける"
+  assert_eq "200" "$(code mini.example.ts.net me@example.com)" "持ち主の端末から tailscale 経由で開ける"
+  assert_eq "200" "$(code mini.example.ts.net me@example.com /review)" "持ち主ならレビュー画面も開ける"
+  assert_eq "403" "$(code mini.example.ts.net)" "ユーザーの付かない中継 (タグ付き端末) は弾く"
+  assert_eq "403" "$(code mini.example.ts.net other@example.com /review)" \
+    "tailnet を共有している他人には、トークン入りのレビュー画面を返さない"
+  assert_eq "403" "$(code evil.example.com me@example.com /review)" \
+    "知らないホスト名は弾く (DNS リバインディング対策)"
+  got=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Host: evil.example.com" \
+    -H "Content-Type: application/json" -d '{}' "http://127.0.0.1:$dash_port/api/action")
+  assert_eq "403" "$got" "知らないホスト名からは操作も受け付けない"
+  kill "$dash_pid" 2>/dev/null; wait "$dash_pid" 2>/dev/null
+  rm -rf "$dash_home"
+  unset -f code
+fi
+
 # ---- symlink 経由の呼び出し ---------------------------------------------
 group "symlink 経由で呼んでも lib を見つけられる"
 if should_run "symlink"; then

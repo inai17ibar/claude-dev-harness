@@ -19,18 +19,22 @@ HARNESS_ROOT=$(cd -P "$(dirname "$_harness_self")/.." && pwd)
 # shellcheck source=../lib/common.sh
 . "$HARNESS_ROOT/lib/common.sh"
 
+# launchd から常駐させる経路では、ポートや公開先を env.sh に置く
+if [ -f "$HARNESS_DIR/env.sh" ]; then
+  # shellcheck source=/dev/null
+  . "$HARNESS_DIR/env.sh"
+fi
+
 PORT="${1:-${HARNESS_DASHBOARD_PORT:-8765}}"
 DASHBOARD_DIR="${HARNESS_DASHBOARD_DIR:-$HARNESS_DIR/dashboard}"
 
 # Pythonがあるか
 harness_require python3
 
-# 一時的なPythonサーバースクリプトを書き出して起動
-TMPDIR_SERVER=$(mktemp -d)
-cleanup_tmp() { rm -rf "$TMPDIR_SERVER"; }
-trap cleanup_tmp EXIT
-
-cat > "$TMPDIR_SERVER/server.py" << 'PYEOF'
+# サーバー本体。最後に exec で python に置き換えるので、一時ファイルは作らない。
+# bash の子として走らせると、bash を止めても (launchctl の停止、Ctrl+C 以外の kill)
+# python が残ってポートを握り続ける。
+SERVER_PY=$(cat << 'PYEOF'
 import http.server
 import json
 import os
@@ -46,6 +50,33 @@ COLLECT_SCRIPT = os.environ["COLLECT_SCRIPT"]
 REVIEW_SCRIPT = os.environ["REVIEW_SCRIPT"]
 TOKEN = os.environ["UI_TOKEN"]
 ALLOWED_REPOS = set(filter(None, os.environ.get("ALLOWED_REPOS", "").split()))
+# tailscale serve 経由で開くときのホスト名と、開いてよい Tailscale のユーザー。
+# サーバーは 127.0.0.1 にしか bind しないので、外から届くのは tailscale serve が
+# 中継したものだけ。中継されたリクエストには Host にこの名前が入り、
+# Tailscale-User-Login に端末の持ち主が入る (タグ付き端末には付かない)。
+REMOTE_HOSTS = set(filter(None, os.environ.get("REMOTE_HOSTS", "").split()))
+ALLOWED_LOGINS = set(filter(None, os.environ.get("ALLOWED_LOGINS", "").split()))
+LOCAL_HOSTS = {"localhost", "127.0.0.1"}
+
+
+def access_error(host_header, login):
+    """開いてよいリクエストなら None、だめなら理由を返す。
+
+    Host を見るのは DNS リバインディング対策も兼ねる。見知らぬ名前で
+    127.0.0.1 に届いたリクエストは、ブラウザが別サイトから送らされたもの。
+    """
+    host = (host_header or "").strip().lower()
+    if host.startswith("["):
+        host = host.split("]")[0] + "]"
+    else:
+        host = host.rsplit(":", 1)[0]
+    if host in LOCAL_HOSTS:
+        return None
+    if host in REMOTE_HOSTS:
+        if login and login in ALLOWED_LOGINS:
+            return None
+        return "この端末のユーザー (%s) には開く権限がありません" % (login or "不明")
+    return "想定外のホスト名です: %s" % (host or "(なし)")
 
 # 画面から実行してよい操作だけを並べる。ここに無いものは弾く。
 # gh に渡す引数はこの表から組み立て、リクエストの文字列をそのまま
@@ -69,6 +100,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def _denied(self):
+        err = access_error(self.headers.get("Host"),
+                           self.headers.get("Tailscale-User-Login"))
+        if err:
+            self._json(403, {"error": err})
+            return True
+        return False
+
     def _json(self, code, payload):
         body = json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(code)
@@ -78,6 +117,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self._denied():
+            return
         parsed = urlparse(self.path)
 
         if parsed.path == "/api/metrics":
@@ -135,6 +176,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
+        if self._denied():
+            return
         if urlparse(self.path).path != "/api/action":
             self.send_error(404)
             return
@@ -182,13 +225,24 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                              "error": (r.stderr or r.stdout or "失敗").strip()[-400:]})
 
 
-with socketserver.TCPServer(("127.0.0.1", PORT), Handler) as httpd:
-    print("🚀 Harness Dashboard")
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    # /api/review は GitHub への問い合わせで数十秒かかることがある。
+    # 1本ずつ捌くと、その間スマホから開いた画面が固まる。
+    daemon_threads = True
+    # launchd の KeepAlive で再起動したとき、直前のソケットが残っていても bind できるように
+    allow_reuse_address = True
+
+
+with Server(("127.0.0.1", PORT), Handler) as httpd:
+    print("🚀 Harness Dashboard", flush=True)
     print("   メトリクス : http://localhost:%d/" % PORT)
     print("   レビュー   : http://localhost:%d/review" % PORT)
-    print("   停止: Ctrl+C")
+    for h in sorted(REMOTE_HOSTS):
+        print("   Tailscale  : https://%s/ (許可: %s)" % (h, " ".join(sorted(ALLOWED_LOGINS)) or "なし"))
+    print("   停止: Ctrl+C", flush=True)
     httpd.serve_forever()
 PYEOF
+)
 
 # 静的ファイルはリポジトリ側を正として毎回配り直す
 mkdir -p "$DASHBOARD_DIR"
@@ -209,10 +263,41 @@ ALLOWED_REPOS=$("$REVIEW_SCRIPT" --repos 2>/dev/null | tr '\n' ' ')
 
 echo "   対象リポジトリ: $ALLOWED_REPOS"
 
+# Tailscale 経由で開けるようにする。名前と持ち主は tailscale から取るので、
+# 普段は設定不要。tailscale が無い・止まっているときは localhost だけになる。
+# 上書きしたいときは env.sh に HARNESS_DASHBOARD_HOSTS / HARNESS_DASHBOARD_LOGINS。
+tailscale_cli() {
+  if command -v tailscale >/dev/null 2>&1; then
+    command -v tailscale
+  elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
+    echo /Applications/Tailscale.app/Contents/MacOS/Tailscale
+  fi
+}
+REMOTE_HOSTS="${HARNESS_DASHBOARD_HOSTS:-}"
+ALLOWED_LOGINS="${HARNESS_DASHBOARD_LOGINS:-}"
+if [ -z "$REMOTE_HOSTS" ] || [ -z "$ALLOWED_LOGINS" ]; then
+  ts=$(tailscale_cli)
+  if [ -n "$ts" ] && ts_json=$("$ts" status --json 2>/dev/null); then
+    [ -n "$REMOTE_HOSTS" ] || REMOTE_HOSTS=$(printf '%s' "$ts_json" \
+      | jq -r '.Self.DNSName // empty | sub("\\.$"; "")' 2>/dev/null)
+    # 開けるのはこのマシンの持ち主の端末だけ。tailnet を共有している他人や
+    # タグ付きの端末 (サーバー類) からは開けない
+    [ -n "$ALLOWED_LOGINS" ] || ALLOWED_LOGINS=$(printf '%s' "$ts_json" \
+      | jq -r '.User[(.Self.UserID|tostring)].LoginName // empty' 2>/dev/null)
+  fi
+fi
+
+# 埋まっていると launchd が延々と再起動するだけなので、理由をはっきり出して止まる
+if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+  harness_die "ポート $PORT は別のプロセスが使っています (lsof -nP -iTCP:$PORT -sTCP:LISTEN)。HARNESS_DASHBOARD_PORT で変えてください"
+fi
+
 PORT="$PORT" \
 DASHBOARD_DIR="$DASHBOARD_DIR" \
 COLLECT_SCRIPT="$COLLECT_SCRIPT" \
 REVIEW_SCRIPT="$REVIEW_SCRIPT" \
 UI_TOKEN="$UI_TOKEN" \
 ALLOWED_REPOS="$ALLOWED_REPOS" \
-  python3 "$TMPDIR_SERVER/server.py"
+REMOTE_HOSTS="$REMOTE_HOSTS" \
+ALLOWED_LOGINS="$ALLOWED_LOGINS" \
+  exec python3 -c "$SERVER_PY"
