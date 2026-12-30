@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harness 日報</title>
+<style>
+  :root {
+    --ground: #eef1f2; --surface: #fff; --surface-2: #f6f8f9;
+    --ink: #101519; --ink-muted: #56646d; --ink-faint: #7d8b94;
+    --border: #d3dade; --border-soft: #e3e9ec;
+    --act: #0d6a6a; --act-bg: #e2efee;
+    --warn: #a5561b; --warn-bg: #f6eae0;
+    --stop: #a3342b; --stop-bg: #f7e6e4;
+    --ok: #1f7a4d; --ok-bg: #e4f1ea;
+    --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, 'Hiragino Sans', 'Noto Sans JP', sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ground: #0e1316; --surface: #161d21; --surface-2: #1b2429;
+      --ink: #e3eaee; --ink-muted: #94a4ae; --ink-faint: #74848e;
+      --border: #28333a; --border-soft: #212b31;
+      --act: #52b8b0; --act-bg: #10302f;
+      --warn: #d68e52; --warn-bg: #33220f;
+      --stop: #e0736a; --stop-bg: #331a17;
+      --ok: #4fb87e; --ok-bg: #12301f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--ground); color: var(--ink);
+         font-family: var(--sans); font-size: 15px; line-height: 1.6; }
+  .wrap { max-width: 980px; margin: 0 auto; padding-inline: 18px; padding-block: 28px 64px; }
+
+  header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 10px; }
+  h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; }
+  .nav { display: flex; gap: 12px; }
+  .nav a { color: var(--act); text-decoration: none; font-size: 13px; }
+  .nav a:hover { text-decoration: underline; }
+  .meta { color: var(--ink-faint); font-size: 12.5px; font-family: var(--mono); margin-left: auto; }
+
+  button { font-family: inherit; font-size: 13px; border-radius: 5px; cursor: pointer;
+           border: 1px solid var(--border); background: var(--surface); color: var(--ink);
+           padding: 5px 11px; }
+  button:hover { border-color: var(--act); color: var(--act); }
+  button:focus-visible { outline: 2px solid var(--act); outline-offset: 2px; }
+  button.primary { background: var(--act-bg); border-color: var(--act); color: var(--act); font-weight: 600; }
+  button:disabled { opacity: .45; cursor: default; }
+
+  .days { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 6px 0 4px; }
+  .days button[aria-pressed="true"] { background: var(--act-bg); border-color: var(--act);
+                                      color: var(--act); font-weight: 600; }
+  .days .date { font-family: var(--mono); font-size: 15px; font-weight: 600; padding: 0 6px; }
+
+  .status { padding: 30px 2px; color: var(--ink-muted); }
+  .status.ng { color: var(--stop); }
+
+  .counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+            gap: 6px; margin: 12px 0 6px; }
+  .count { background: var(--surface); border: 1px solid var(--border-soft); border-radius: 6px;
+           padding: 6px 9px; }
+  .count .n { font-family: var(--mono); font-size: 19px; font-weight: 600; line-height: 1.2; }
+  .count .l { font-size: 11.5px; color: var(--ink-muted); }
+  .count.stop .n { color: var(--stop); } .count.warn .n { color: var(--warn); }
+  .count.act .n { color: var(--act); } .count.ok .n { color: var(--ok); }
+  .count.zero .n { color: var(--ink-faint); font-weight: 400; }
+
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+          padding: 14px 16px 12px; margin-top: 14px; }
+  .card h2 { font-size: 16px; margin: 0; font-family: var(--mono); font-weight: 600; }
+  .card h2 a { color: inherit; text-decoration: none; }
+  .card h2 a:hover { color: var(--act); }
+  .card .err { color: var(--stop); font-size: 13px; margin-top: 6px; }
+
+  .ai { border-color: var(--act); }
+  .ai .head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .ai .head h2 { font-family: var(--sans); }
+  .ai .note { color: var(--ink-faint); font-size: 12px; font-family: var(--mono); }
+  .ai .body { margin-top: 8px; font-size: 14.5px; }
+  .ai .body h3 { font-size: 13.5px; font-family: var(--mono); margin: 14px 0 2px; }
+  .ai .body p { margin: 4px 0; }
+  .ai .body ul { margin: 2px 0; padding-left: 20px; }
+  .ai .empty { color: var(--ink-muted); font-size: 13.5px; margin: 8px 0 2px; }
+  .ai .ng { color: var(--stop); font-size: 13px; }
+
+  .group { margin-top: 10px; }
+  .group h3 { font-size: 12px; margin: 0 0 4px; color: var(--ink-faint); letter-spacing: .04em; }
+  .item { display: flex; gap: 9px; align-items: baseline; flex-wrap: wrap;
+          padding: 6px 0; border-top: 1px solid var(--border-soft); }
+  .item:first-of-type { border-top: 0; }
+  .num { font-family: var(--mono); font-size: 12.5px; color: var(--ink-faint); white-space: nowrap; }
+  .num a { color: inherit; text-decoration: none; }
+  .num a:hover { color: var(--act); text-decoration: underline; }
+  .title { flex: 1; min-width: 200px; font-size: 14px; }
+  .tags { display: flex; gap: 5px; flex-wrap: wrap; }
+  .tag { font-family: var(--mono); font-size: 11px; padding: 2px 7px; border-radius: 3px;
+         white-space: nowrap; text-decoration: none; }
+  a.tag:hover { text-decoration: underline; }
+  .t-warn { background: var(--warn-bg); color: var(--warn); }
+  .t-stop { background: var(--stop-bg); color: var(--stop); }
+  .t-ok { background: var(--ok-bg); color: var(--ok); }
+  .t-act { background: var(--act-bg); color: var(--act); }
+  .t-dim { background: var(--surface-2); color: var(--ink-faint); }
+
+  details { margin-top: 8px; }
+  summary { cursor: pointer; font-size: 13px; color: var(--act); padding: 4px 0; }
+  .quiet { color: var(--ink-faint); font-size: 13px; margin-top: 14px; }
+  .runs { font-family: var(--mono); font-size: 12.5px; color: var(--ink-muted); }
+  .runs div { padding: 2px 0; }
+
+  @media (max-width: 600px) {
+    .wrap { padding-inline: 12px; padding-block: 18px 48px; }
+    .meta { margin-left: 0; flex-basis: 100%; }
+    .title { min-width: 0; flex-basis: 100%; order: 3; }
+    .tags { order: 4; }
+    .counts { grid-template-columns: repeat(4, 1fr); gap: 5px; }
+    .count { padding: 5px 7px; }
+    .count .n { font-size: 16px; }
+    .count .l { font-size: 10.5px; line-height: 1.3; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>Harness 日報</h1>
+    <span class="nav"><a href="/progress">進捗 →</a><a href="/chat">相談 →</a><a href="/review">レビュー →</a><a href="/">メトリクス →</a></span>
+    <span class="meta" id="meta"></span>
+  </header>
+
+  <div class="days">
+    <button id="d-today">今日</button>
+    <button id="d-yday">昨日</button>
+    <button id="d-prev" aria-label="前の日">←</button>
+    <span class="date" id="date"></span>
+    <button id="d-next" aria-label="次の日">→</button>
+    <button id="reload">再読み込み</button>
+  </div>
+
+  <div id="status" class="status">読み込み中…</div>
+  <div id="board"></div>
+
+</div>
+
+<script>
+const TOKEN = "__UI_TOKEN__";
+const $ = (id) => document.getElementById(id);
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+function link(href, text, cls) {
+  const a = el("a", cls || "", text);
+  a.href = href; a.target = "_blank"; a.rel = "noopener";
+  return a;
+}
+
+// 日付は端末の暦で数える (Mac mini と同じタイムゾーンで使う前提)
+function iso(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate());
+}
+function shift(day, n) {
+  const [y, m, d] = day.split("-").map(Number);
+  return iso(new Date(y, m - 1, d + n));
+}
+const TODAY = iso(new Date());
+const WEEK = ["日", "月", "火", "水", "木", "金", "土"];
+function label(day) {
+  const [y, m, d] = day.split("-").map(Number);
+  const w = WEEK[new Date(y, m - 1, d).getDay()];
+  const rel = day === TODAY ? "今日" : day === shift(TODAY, -1) ? "昨日" : "";
+  return day + " (" + w + ")" + (rel ? "  " + rel : "");
+}
+
+let day = /^#\d{4}-\d{2}-\d{2}$/.test(location.hash) ? location.hash.slice(1) : TODAY;
+let data = null;
+
+// ---- 集計タイル ----------------------------------------------------------
+const TILES = [
+  ["agent_issues", "エージェントが作業", "act"],
+  ["agent_prs", "PR を作成", "act"],
+  ["prs_merged", "マージ", "ok"],
+  ["held", "指摘で停止", "warn"],
+  ["device", "実機確認待ち", "warn"],
+  ["failed", "失敗", "stop"],
+  ["issues_opened", "Issue 作成", ""],
+  ["issues_closed", "Issue 完了", "ok"],
+  ["commits", "コミット", ""],
+];
+function tiles(t) {
+  const box = el("div", "counts");
+  for (const [k, l, tone] of TILES) {
+    const n = t[k] || 0;
+    const c = el("div", "count " + (n ? tone : "zero"));
+    c.append(el("div", "n", String(n)), el("div", "l", l));
+    box.append(c);
+  }
+  return box;
+}
+
+// ---- AI のまとめ ---------------------------------------------------------
+// claude の Markdown を、見出し・箇条書き・段落だけ DOM に起こす (HTML としては解釈しない)
+function renderText(text) {
+  const box = el("div", "body");
+  let ul = null;
+  for (const raw of text.split("\n")) {
+    const line = raw.trimEnd();
+    if (!line.trim()) { ul = null; continue; }
+    const h = line.match(/^#{1,4}\s+(.*)$/);
+    const li = line.match(/^\s*[-*・]\s+(.*)$/);
+    if (h) { ul = null; box.append(el("h3", "", h[1])); }
+    else if (li) {
+      if (!ul) { ul = el("ul"); box.append(ul); }
+      ul.append(el("li", "", li[1].replace(/\*\*/g, "")));
+    } else { ul = null; box.append(el("p", "", line.replace(/\*\*/g, ""))); }
+  }
+  return box;
+}
+function aiCard() {
+  const card = el("div", "card ai");
+  const head = el("div", "head");
+  head.append(el("h2", "", "まとめ"));
+  const s = data.summary;
+  const btn = el("button", s ? "" : "primary", s ? "まとめ直す" : "AI でまとめる");
+  head.append(btn);
+  if (s) {
+    const at = new Date(s.generated);
+    const note = at.toLocaleString("ja-JP", { month: "numeric", day: "numeric",
+                                              hour: "2-digit", minute: "2-digit" }) + " 時点";
+    head.append(el("span", "note", note + (s.cost ? "  $" + Number(s.cost).toFixed(3) : "")));
+  }
+  card.append(head);
+  const msg = el("div", "");
+  if (s) card.append(renderText(s.text));
+  else card.append(el("p", "empty", day === TODAY
+    ? "今日の分はまだまとめていません。押すとここまでの動きを Claude が文章にします（数十秒）。"
+    : "この日の分はまだまとめていません。押すと Claude が文章にします（数十秒）。"));
+  if (s && day === TODAY) card.append(el("p", "note", "今日の分は、まとめた時点までの内容です。"));
+  card.append(msg);
+  btn.addEventListener("click", async () => {
+    btn.disabled = true; btn.textContent = "まとめています…";
+    msg.className = ""; msg.textContent = "";
+    try {
+      const res = await fetch("/api/summary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Harness-Token": TOKEN },
+        body: JSON.stringify({ date: day }),
+      });
+      const j = await res.json();
+      if (!res.ok) throw new Error(j.error || res.status);
+      data.summary = j;
+      card.replaceWith(aiCard());
+    } catch (e) {
+      msg.className = "ng"; msg.textContent = "まとめられませんでした: " + e.message;
+      btn.disabled = false; btn.textContent = s ? "まとめ直す" : "AI でまとめる";
+    }
+  });
+  return card;
+}
+
+// ---- リポジトリごと ------------------------------------------------------
+function outcomeTags(repo, w) {
+  const box = el("span", "tags");
+  const seen = new Set();
+  const add = (key, node) => { if (!seen.has(key)) { seen.add(key); box.append(node); } };
+  for (const o of w.outcomes) {
+    switch (o.type) {
+      case "pr_created": add("pr", o.url ? link(o.url, "PR 作成", "tag t-act") : el("span", "tag t-act", "PR 作成")); break;
+      case "reviewed":
+        add("rv", o.findings === "0" ? el("span", "tag t-ok", "指摘なし")
+                                     : el("span", "tag t-warn", "指摘 " + o.findings + " 件"));
+        break;
+      case "held": add("held", el("span", "tag t-warn", "人の確認待ち")); break;
+      case "device_check": add("dev", el("span", "tag t-warn", "実機確認待ち")); break;
+      case "merged": add("m", el("span", "tag t-ok", "マージ")); break;
+      case "merge_scheduled": add("ms", el("span", "tag t-ok", "マージ予約")); break;
+      case "agent_timeout": add("to", el("span", "tag t-stop", "タイムアウト")); break;
+      case "failed":
+        add("f" + o.stage + o.reason, el("span", "tag t-stop",
+          "失敗" + (o.stage || o.reason ? ": " + [o.stage, o.reason].filter(Boolean).join(" / ") : "")));
+        break;
+    }
+  }
+  if (!box.childNodes.length && w.outcomes.some((o) => o.type === "agent_done"))
+    box.append(el("span", "tag t-dim", "実装済み"));
+  if (!box.childNodes.length) box.append(el("span", "tag t-dim", "途中"));
+  return box;
+}
+function row(numNode, title, tags) {
+  const r = el("div", "item");
+  const n = el("span", "num"); n.append(numNode);
+  r.append(n, el("span", "title", title));
+  if (tags) r.append(tags);
+  return r;
+}
+function group(title, rows, foldOver) {
+  const g = el("div", "group");
+  g.append(el("h3", "", title + "  " + rows.length));
+  if (foldOver && rows.length > foldOver) {
+    rows.slice(0, foldOver).forEach((x) => g.append(x));
+    const d = el("details"); d.append(el("summary", "", "ほか " + (rows.length - foldOver) + " 件"));
+    rows.slice(foldOver).forEach((x) => d.append(x));
+    g.append(d);
+  } else rows.forEach((x) => g.append(x));
+  return g;
+}
+function busy(r) {
+  return ["agent", "prs_opened", "prs_merged", "prs_closed", "issues_opened",
+          "issues_closed", "commits"].some((k) => (r[k] || []).length) || r.error;
+}
+function repoCard(r) {
+  const card = el("div", "card");
+  const gh = "https://github.com/" + r.repo;
+  const h = el("h2"); h.append(link(gh, r.repo)); card.append(h);
+  if (r.error) card.append(el("div", "err", "GitHub から取れませんでした: " + r.error));
+
+  if (r.agent && r.agent.length)
+    card.append(group("nightly のエージェント", r.agent.map((w) => row(
+      link(gh + "/issues/" + w.issue, "#" + w.issue), w.title || "(タイトル不明)", (() => {
+        const t = outcomeTags(r.repo, w);
+        t.prepend(el("span", "tag t-dim", w.runs.join("・") + " の回"));
+        return t;
+      })()))));
+
+  const prRow = (p, extra) => {
+    const tags = el("span", "tags");
+    if (p.agent) tags.append(el("span", "tag t-dim", "エージェント"));
+    else if (p.author) tags.append(el("span", "tag t-dim", p.author));
+    if (extra) tags.append(extra);
+    return row(link(p.url, "#" + p.number), p.title, tags);
+  };
+  if ((r.prs_merged || []).length)
+    card.append(group("マージした PR", r.prs_merged.map((p) => prRow(p))));
+  // エージェントの PR は上の段に出ているので、ここでは人の PR と、上に無いものだけ
+  const shown = new Set((r.agent || []).map((w) => w.issue));
+  const opened = (r.prs_opened || []).filter((p) => !(p.agent && shown.has(p.issue)));
+  if (opened.length)
+    card.append(group("開いた PR", opened.map((p) => prRow(p, p.draft ? el("span", "tag t-dim", "Draft") : null)), 6));
+  if ((r.prs_closed || []).length)
+    card.append(group("マージせず閉じた PR", r.prs_closed.map((p) => prRow(p))));
+  if ((r.issues_opened || []).length)
+    card.append(group("作った Issue", r.issues_opened.map((i) => {
+      const tags = el("span", "tags");
+      i.labels.filter((l) => ["automation", "idea"].includes(l))
+        .forEach((l) => tags.append(el("span", "tag " + (l === "automation" ? "t-act" : "t-dim"), l)));
+      return row(link(i.url, "#" + i.number), i.title, tags);
+    }), 6));
+  if ((r.issues_closed || []).length)
+    card.append(group("閉じた Issue", r.issues_closed.map((i) => row(
+      link(i.url, "#" + i.number), i.title,
+      el("span", "tag " + (i.reason === "NOT_PLANNED" ? "t-dim" : "t-ok"),
+         i.reason === "NOT_PLANNED" ? "見送り" : "完了"))), 6));
+  if ((r.commits || []).length)
+    card.append(group("既定ブランチへのコミット", r.commits.map((c) => row(
+      link(c.url, c.sha), c.message)), 5));
+  return card;
+}
+
+const STATUS_JA = { success: "成功", no_work: "対象なし", failed: "失敗",
+                    auth_failed: "ログイン切れ", running: "実行中", interrupted: "中断" };
+function runsBox() {
+  const d = el("details");
+  const parts = Object.entries(data.run_statuses || {})
+    .map(([k, n]) => (STATUS_JA[k] || k) + " " + n);
+  d.append(el("summary", "", "nightly " + data.runs.length + " 回" + (parts.length ? "（" + parts.join(" / ") + "）" : "")));
+  const box = el("div", "runs");
+  for (const r of data.runs) {
+    const s = STATUS_JA[r.status || "running"] || r.status;
+    box.append(el("div", "", r.started.slice(11, 16) + "  " + s
+      + (r.halted ? "  3回連続失敗で停止" : "") + (r.auth_failed ? "  ログイン切れ" : "")));
+  }
+  d.append(box);
+  return d;
+}
+
+function render() {
+  const board = $("board");
+  board.replaceChildren();
+  board.append(tiles(data.totals || {}));
+  board.append(aiCard());
+  const repos = data.repos || [];
+  repos.filter(busy).forEach((r) => board.append(repoCard(r)));
+  const quiet = repos.filter((r) => !busy(r)).map((r) => r.repo.split("/")[1]);
+  if (quiet.length) board.append(el("p", "quiet", "動きのなかったリポジトリ: " + quiet.join(", ")));
+  if (!repos.some(busy)) board.append(el("p", "quiet", "この日は何も動いていません。"));
+  if (data.runs && data.runs.length) board.append(runsBox());
+}
+
+async function load() {
+  $("date").textContent = label(day);
+  $("d-today").setAttribute("aria-pressed", String(day === TODAY));
+  $("d-yday").setAttribute("aria-pressed", String(day === shift(TODAY, -1)));
+  $("d-next").disabled = day >= TODAY;
+  history.replaceState(null, "", day === TODAY ? location.pathname : "#" + day);
+  $("status").hidden = false; $("status").className = "status";
+  $("status").textContent = "読み込み中…（GitHub に問い合わせるので数秒〜数十秒）";
+  $("board").replaceChildren();
+  const want = day;
+  try {
+    const res = await fetch("/api/activity?date=" + encodeURIComponent(day));
+    const j = await res.json();
+    if (!res.ok) throw new Error(j.error || res.status);
+    if (want !== day) return;  // 読み込み中に日を変えた
+    data = j;
+    $("status").hidden = true;
+    $("meta").textContent = new Date(j.generated).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" }) + " 取得";
+    render();
+  } catch (e) {
+    if (want !== day) return;
+    $("status").className = "status ng";
+    $("status").textContent = "読み込めませんでした: " + e.message;
+  }
+}
+
+$("d-today").onclick = () => { day = TODAY; load(); };
+$("d-yday").onclick = () => { day = shift(TODAY, -1); load(); };
+$("d-prev").onclick = () => { day = shift(day, -1); load(); };
+$("d-next").onclick = () => { if (day < TODAY) { day = shift(day, 1); load(); } };
+$("reload").onclick = load;
+load();
+</script>
+</body>
+</html>

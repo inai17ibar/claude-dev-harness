@@ -1183,6 +1183,127 @@ EOF
   rm -rf "$t"
 fi
 
+group "harness-activity-data / 日報 — 1 日に起きたことをまとめる"
+# その日の nightly のログと GitHub の動きを拾うこと、日付の外のものは入れないこと、
+# AI のまとめは道具なしの claude に JSON だけ渡し、トークン付きの操作でだけ走ることを確かめる。
+if should_run "activity-data"; then
+  t=$(mktemp -d)
+  mkdir -p "$t/bin" "$t/h/nightly/logs"
+  echo "o/r" > "$t/h/repos.txt"
+  today=$(date '+%Y-%m-%d'); tag=$(date '+%Y%m%d')
+  now_iso=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+  old="2019-06-01T00:00:00Z"
+  cat > "$t/bin/gh" << EOF
+#!/bin/bash
+case "\$*" in
+  *"pr list"*"--state all"*)
+    echo '[{"number":30,"title":"エージェントの PR","url":"p30","state":"MERGED","createdAt":"$now_iso","mergedAt":"$now_iso","closedAt":"$now_iso","headRefName":"agent/issue-5-x","author":{"login":"me"},"isDraft":false},
+           {"number":31,"title":"人の PR","url":"p31","state":"OPEN","createdAt":"$now_iso","mergedAt":null,"closedAt":null,"headRefName":"feature/y","author":{"login":"me"},"isDraft":true},
+           {"number":32,"title":"閉じた PR","url":"p32","state":"CLOSED","createdAt":"$old","mergedAt":null,"closedAt":"$now_iso","headRefName":"feature/z","author":{"login":"me"},"isDraft":false},
+           {"number":33,"title":"古い PR","url":"p33","state":"MERGED","createdAt":"$old","mergedAt":"$old","closedAt":"$old","headRefName":"agent/issue-1-x","author":{"login":"me"},"isDraft":false}]' ;;
+  *"issue list"*"--state all"*)
+    echo '[{"number":40,"title":"新しい Issue","url":"i40","state":"OPEN","createdAt":"$now_iso","closedAt":null,"labels":[{"name":"automation"}],"stateReason":null,"author":{"login":"me"}},
+           {"number":41,"title":"見送り","url":"i41","state":"CLOSED","createdAt":"$old","closedAt":"$now_iso","labels":[],"stateReason":"NOT_PLANNED","author":{"login":"me"}},
+           {"number":42,"title":"古い","url":"i42","state":"CLOSED","createdAt":"$old","closedAt":"$old","labels":[],"stateReason":"COMPLETED","author":{"login":"me"}}]' ;;
+  "api repos/o/r/commits"*)
+    echo '[{"sha":"aaaaaaaaaa","html_url":"c1","parents":[{},{}],"commit":{"message":"Merge pull request #30","author":{"date":"$now_iso"}}},
+           {"sha":"bbbbbbbbbb","html_url":"c2","parents":[{}],"commit":{"message":"README を直す\n\n本文","author":{"date":"$now_iso"}}}]' ;;
+  *) echo '[]' ;;
+esac
+EOF
+  chmod +x "$t/bin/gh"
+  cat > "$t/h/nightly/logs/run-${tag}_020000.log" << 'EOF'
+[x] ── o/r ──
+HARNESS_EVENT:skipped issue=7 pr=70 reason=open_pr
+[02:00:01] ▶️  Issue #5 開始: 一覧を速くする
+HARNESS_EVENT:agent_done issue=5
+HARNESS_EVENT:pr_created issue=5 url=p30
+HARNESS_EVENT:reviewed issue=5 pr=30 findings=2
+HARNESS_EVENT:held issue=5 pr=30 url=p30
+[02:10:01] ▶️  Issue #6 開始: 落ちる
+HARNESS_EVENT:failed issue=6 stage=agent reason=timeout
+[x] 📊 サマリー作成...
+FINAL_STATUS=success
+EOF
+  printf '[x] ── o/r ──\n[x] ▶️  Issue #8 開始: 昔の\nHARNESS_EVENT:agent_done issue=8\nFINAL_STATUS=success\n' \
+    > "$t/h/nightly/logs/run-20190601_020000.log"
+
+  out=$(PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-activity-data.sh" 2>"$t/err")
+  tot() { printf '%s' "$out" | jq -r ".totals.$1"; }
+  assert_eq "$today" "$(printf '%s' "$out" | jq -r '.date')" "日付を省くと今日"
+  assert_eq "5 6" "$(printf '%s' "$out" | jq -r '[.repos[0].agent[].issue] | map(tostring) | join(" ")')" \
+    "その日の回で手を動かした Issue だけ (PR 待ちで素通りした #7 と別の日の #8 は入れない)"
+  assert_eq "一覧を速くする" "$(printf '%s' "$out" | jq -r '.repos[0].agent[0].title')" "開始行から Issue のタイトルを取る"
+  assert_eq "1 1 1 1" "$(tot agent_prs) $(tot held) $(tot failed) $(tot prs_merged)" "PR 作成・指摘で停止・失敗・マージを数える"
+  assert_eq "30 31" "$(printf '%s' "$out" | jq -r '[.repos[0].prs_opened[].number] | map(tostring) | join(" ")')" \
+    "その日に開いた PR だけ (古い PR は入れない)"
+  assert_eq "32" "$(printf '%s' "$out" | jq -r '[.repos[0].prs_closed[].number] | map(tostring) | join(" ")')" \
+    "マージせず閉じた PR は別に数える"
+  assert_eq "true false" "$(printf '%s' "$out" | jq -r '[.repos[0].prs_opened[].agent] | map(tostring) | join(" ")')" \
+    "エージェントの PR と人の PR を見分ける"
+  assert_eq "40|41:NOT_PLANNED" "$(printf '%s' "$out" | jq -r '([.repos[0].issues_opened[].number]|map(tostring)|join(",")) + "|" + ([.repos[0].issues_closed[] | "\(.number):\(.reason)"]|join(","))')" \
+    "その日に作った Issue と閉じた Issue (理由つき)"
+  assert_eq "README を直す" "$(printf '%s' "$out" | jq -r '[.repos[0].commits[].message] | join(",")')" \
+    "コミットはマージコミットを除き、1 行目だけ"
+  printf '[x] ── o/r ──\n' > "$t/h/nightly/logs/run-${tag}_010000.log"
+  out=$(PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-activity-data.sh" 2>/dev/null)
+  assert_eq "interrupted success" "$(printf '%s' "$out" | jq -r '[.runs[].status] | join(" ")')" \
+    "終わりの印が無く、今動いてもいない回は「中断」"
+  out=$(PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-activity-data.sh" --date 2019-06-01 2>/dev/null)
+  assert_eq "8" "$(printf '%s' "$out" | jq -r '[.repos[0].agent[].issue] | map(tostring) | join(" ")')" "--date で過去の日を見る"
+  if PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-activity-data.sh" --date 'x;id' >/dev/null 2>&1; then
+    ng "日付の形でなければ止まる"
+  else ok "日付の形でなければ止まる"; fi
+
+  # ---- ダッシュボードの日報 ----
+  cat > "$t/bin/claude" << EOF
+#!/bin/bash
+printf '%s\n' "\$@" > "$t/claude.args"
+cat > "$t/claude.stdin"
+python3 -c 'import json; print(json.dumps({"is_error": False, "total_cost_usd": 0.02, "result": "### o/r\n- #5 は指摘 2 件で停止"}))'
+EOF
+  chmod +x "$t/bin/claude"
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" HARNESS_DASHBOARD_DIR="$t/h/dashboard" \
+    HARNESS_DASHBOARD_HOSTS="mini.example.ts.net" HARNESS_DASHBOARD_LOGINS="me@example.com" \
+    "$ROOT/bin/harness-dashboard.sh" "$port" >"$t/out.log" 2>&1 &
+  srv=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break
+    sleep 0.5
+  done
+  page=$(curl -s "http://127.0.0.1:$port/summary")
+  tok=$(printf '%s' "$page" | sed -n 's/.*const TOKEN = "\([0-9a-f]*\)".*/\1/p')
+  assert_nonempty "$tok" "日報画面にはトークンが埋め込まれる"
+  code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+  assert_eq "200" "$(code "http://127.0.0.1:$port/api/activity")" "今日の動きを返す"
+  assert_eq "1" "$(curl -s "http://127.0.0.1:$port/api/activity" | jq -r '.totals.held')" "中身は harness-activity-data の集計"
+  assert_eq "400 400" "$(code "http://127.0.0.1:$port/api/activity?date=2999-01-01") $(code "http://127.0.0.1:$port/api/activity?date=x")" \
+    "未来の日付や日付でないものは断る"
+  assert_eq "403" "$(code -H 'Host: mini.example.ts.net' "http://127.0.0.1:$port/api/activity")" \
+    "Tailscale の持ち主でなければ見せない"
+  post() {  # post <json> [token]
+    curl -s -w '\n%{http_code}' -X POST -H "Content-Type: application/json" \
+      ${2:+-H "X-Harness-Token: $2"} -d "$1" "http://127.0.0.1:$port/api/summary"
+  }
+  assert_eq "403" "$(post "{\"date\":\"$today\"}" | tail -1)" "トークンが無ければ claude を呼ばない"
+  assert_eq "400" "$(post '{"date":"2019-06-01"}' "$tok" | tail -1)" "古すぎる日はまとめない"
+  res=$(post "{\"date\":\"$today\"}" "$tok")
+  assert_eq "200" "$(printf '%s' "$res" | tail -1)" "トークンがあればまとめる"
+  assert_eq "### o/r" "$(printf '%s' "$res" | sed '$d' | jq -r '.text' | head -1)" "claude の文章を返す"
+  assert_eq "1:" "$(grep -c '^--tools$' "$t/claude.args"):$(grep -A1 '^--tools$' "$t/claude.args" | tail -1)" \
+    "まとめる claude には道具を何も渡さない (--tools \"\")"
+  assert_eq "1" "$(grep -c '^--strict-mcp-config$' "$t/claude.args")" "MCP サーバーも使わせない"
+  assert_eq "1" "$(grep -c '一覧を速くする' "$t/claude.stdin")" "その日の記録は stdin で渡す"
+  assert_eq "true" "$([ -f "$t/h/summaries/$today.json" ] && echo true)" "まとめは日付ごとに保存する"
+  assert_eq "### o/r" "$(curl -s "http://127.0.0.1:$port/api/activity" | jq -r '.summary.text' | head -1)" \
+    "次に開いたときは保存したまとめを出す (claude を呼び直さない)"
+
+  kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
+  unset -f tot code post
+  rm -rf "$t"
+fi
+
 # ---- 構文チェック --------------------------------------------------------
 group "全スクリプトの構文チェック"
 while IFS= read -r f; do
