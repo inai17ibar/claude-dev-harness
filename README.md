@@ -345,7 +345,7 @@ harness-collect-metrics | jq .summary
 | `/` | 実行数・成功率・最近の実行ログ |
 | `/review` | **レビュー画面。** 要対応の PR / レビュー待ち / idea バックログを一覧し、画面から操作できる |
 | `/progress` | **リポジトリ別の進捗。** automation の Issue が今どこにいるか（実行中・詰まり・確認待ち・自動で進行中・順番待ち）と、直近7日のマージ、idea の数、nightly の状態（実行中 / ログイン切れ / 3回連続失敗で停止） |
-
+| `/summary` | **日報。** 今日・昨日（← → で過去 90 日まで）に起きたことを 1 画面に。nightly のエージェントが各 Issue で何をしたか（PR 作成・指摘で停止・実機確認待ち・失敗）と、マージ・開いた PR・作った / 閉じた Issue・既定ブランチへのコミット。「AI でまとめる」で Claude が文章の日報にする |
 | `/chat` | **相談。** リポジトリを選んで話しかけると、Claude がコードを読みながら夜間ジョブに渡す Issue の下書きを作る。直してから `idea` か `automation` を選んで作成する |
 
 チャット欄の Claude に渡すのは、ファイルを読む道具（Read / Grep / Glob）だけです。
@@ -356,6 +356,12 @@ harness-collect-metrics | jq .summary
 「Issue を作成」を押したときだけで、`automation` を選ぶと確認を挟みます。
 モデルは `env.sh` の `HARNESS_CHAT_MODEL`（既定 `sonnet`）で変えられます。
 1 往復は数セント・10〜30 秒ほどです。
+
+日報の「AI でまとめる」は、その日の記録（JSON）だけを Claude に渡して文章にさせます。
+道具は何も渡しません（`--tools ""`）。まとめは `~/.claude-harness/summaries/<日付>.json` に
+保存し、次に開いたときはそれを出すので、押したときだけ費用がかかります（1 回数セント）。
+今日の分は押した時点までの内容なので、夜にもう一度「まとめ直す」と 1 日分になります。
+日付の区切りは Mac mini のタイムゾーンです。
 
 進捗画面は GitHub の状態と nightly のログ（`~/.claude-harness/nightly/logs/run-*.log`）を
 突き合わせます。GitHub だけでは「エージェントが今書いている最中」と「失敗して止まった」が
@@ -384,7 +390,7 @@ launchd/install.sh                                                     # com.har
 tailscale serve --bg --https=443 http://127.0.0.1:8766
 ```
 
-`https://<マシン名>.<tailnet>.ts.net/` と `/review`・`/progress`・`/chat` を、MacBook のブラウザや iPhone の
+`https://<マシン名>.<tailnet>.ts.net/` と `/review`・`/progress`・`/summary`・`/chat` を、MacBook のブラウザや iPhone の
 Safari（Tailscale アプリを入れた状態）で開けます。iPhone では共有メニューから
 「ホーム画面に追加」しておくとアプリのように開けます。
 

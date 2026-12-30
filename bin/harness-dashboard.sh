@@ -44,6 +44,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -52,6 +53,8 @@ DASHBOARD_DIR = Path(os.environ["DASHBOARD_DIR"])
 COLLECT_SCRIPT = os.environ["COLLECT_SCRIPT"]
 REVIEW_SCRIPT = os.environ["REVIEW_SCRIPT"]
 PROGRESS_SCRIPT = os.environ["PROGRESS_SCRIPT"]
+ACTIVITY_SCRIPT = os.environ["ACTIVITY_SCRIPT"]
+SUMMARY_DIR = Path(os.environ["SUMMARY_DIR"])
 TOKEN = os.environ["UI_TOKEN"]
 REPO_SCRIPT = os.environ["REPO_SCRIPT"]
 # 操作してよいリポジトリ。画面から登録できるので、起動時に固定せず数秒ごとに読み直す
@@ -197,6 +200,99 @@ def run_chat(repo, messages):
     return {"reply": text, "draft": draft, "cost": out.get("total_cost_usd")}
 
 
+# ---- 作業サマリー -----------------------------------------------------------
+# 1 日分の動き (harness-activity-data.sh の JSON) を claude に文章でまとめさせる。
+# 材料は JSON だけで足りるので、道具は何も渡さない (--tools "")。
+# 結果は日付ごとに保存し、開くたびに claude を呼ばない。
+SUMMARY_DAYS = 90
+SUMMARY_SLOT = threading.Semaphore(1)
+SUMMARY_SYSTEM = """あなたは Claude Dev Harness の作業日報を書く係です。
+渡される JSON は、ある 1 日に nightly のエージェントと人が GitHub 上でやったことの記録です。
+これを、持ち主が朝や夜に 1 分で読める日本語の日報にまとめてください。
+
+- 最初に全体を 2〜3 行で。何が進み、何が人の確認待ちで、何が詰まっているか。
+- 続けてリポジトリごとに見出し (### owner/repo) を付け、箇条書きで要点だけ。
+  動きの無かったリポジトリは書かない。
+- エージェントの作業 (agent) は Issue ごとに結果を一言で。指摘で止めた (held)、
+  実機確認待ち (device_check)、失敗 (failed / agent_timeout) は必ず書く。
+- 人がやった作業 (エージェント以外の PR、コミット、Issue の作成) も拾う。
+- 番号は #123 の形で書く。URL は書かない。推測で補わない。
+- 最後に「人がやること」を箇条書きで (無ければ省く)。
+- Markdown の見出しは ### だけ、強調は使わない。"""
+
+
+def valid_day(s):
+    """画面から来た日付。今日から SUMMARY_DAYS 日前までだけ受け付ける。"""
+    if not isinstance(s, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return None
+    try:
+        d = datetime.strptime(s, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    today = date.today()
+    if d > today or d < today - timedelta(days=SUMMARY_DAYS):
+        return None
+    return d.isoformat()
+
+
+def activity(day):
+    r = subprocess.run([ACTIVITY_SCRIPT, "--date", day], capture_output=True,
+                       text=True, timeout=150)
+    if r.returncode != 0 or not r.stdout.strip():
+        raise RuntimeError((r.stderr or "no output").strip()[-400:])
+    return json.loads(r.stdout)
+
+
+def summary_path(day):
+    return SUMMARY_DIR / ("%s.json" % day)
+
+
+def load_summary(day):
+    try:
+        return json.loads(summary_path(day).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_summary(day, data):
+    # 材料を削る。長い一覧は数で足りる
+    slim = {"date": data.get("date"), "totals": data.get("totals"),
+            "nightly_runs": data.get("run_statuses"), "repos": []}
+    for r in data.get("repos", []):
+        keys = ("agent", "prs_opened", "prs_merged", "prs_closed", "issues_opened",
+                "issues_closed", "commits")
+        if not any(r.get(k) for k in keys):
+            continue
+        slim["repos"].append({k: r.get(k) for k in ("repo",) + keys if r.get(k)})
+    prompt = ("%s の記録です。日報にまとめてください。\n\n```json\n%s\n```"
+              % (day, json.dumps(slim, ensure_ascii=False)[:60000]))
+    r = subprocess.run(
+        [CLAUDE_BIN, "-p", "--model", CHAT_MODEL, "--tools", "", "--strict-mcp-config",
+         "--no-session-persistence", "--output-format", "json",
+         "--append-system-prompt", SUMMARY_SYSTEM],
+        input=prompt, capture_output=True, text=True, timeout=CHAT_TIMEOUT,
+        cwd=str(Path.home()))
+    raw = (r.stdout or "") + (r.stderr or "")
+    if re.search(r"Failed to authenticate|OAuth session expired|OAuth token has expired|Please run /login", raw):
+        raise RuntimeError("claude のログインが切れています (Mac mini で claude を起動して /login)")
+    if re.search(r"usage limit reached|hit your limit", raw):
+        raise RuntimeError("claude の使用量の上限に達しています")
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        raise RuntimeError((raw or "claude が何も返しませんでした").strip()[-300:])
+    if out.get("is_error"):
+        raise RuntimeError(str(out.get("result") or "claude がエラーを返しました")[-300:])
+    result = {"date": day, "text": (out.get("result") or "").strip(),
+              "generated": datetime.now().astimezone().isoformat(timespec="seconds"),
+              "cost": out.get("total_cost_usd")}
+    SUMMARY_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = summary_path(day).with_suffix(".tmp")
+    tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(summary_path(day))
+    return result
+
+
 def valid_repo(repo):
     return isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo) \
         and repo in allowed_repos()
@@ -265,6 +361,23 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self.send_error(504, "collect timeout")
             return
 
+        if parsed.path == "/api/activity":
+            day = valid_day(parse_qs(parsed.query).get("date", [date.today().isoformat()])[0])
+            if not day:
+                self._json(400, {"error": "日付が不正です (今日から%d日前まで)" % SUMMARY_DAYS})
+                return
+            try:
+                data = activity(day)
+            except subprocess.TimeoutExpired:
+                self._json(504, {"error": "GitHub への問い合わせがタイムアウトしました"})
+                return
+            except Exception as e:
+                self._json(500, {"error": str(e)})
+                return
+            data["summary"] = load_summary(day)
+            self._json(200, data)
+            return
+
         if parsed.path in ("/api/review", "/api/progress"):
             script = REVIEW_SCRIPT if parsed.path == "/api/review" else PROGRESS_SCRIPT
             try:
@@ -286,7 +399,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # 別ページから勝手に操作されないようにするため。
         page = {"/review": "review.html", "/review.html": "review.html",
                 "/chat": "chat.html", "/chat.html": "chat.html",
-                "/progress": "progress.html", "/progress.html": "progress.html"}.get(parsed.path)
+                "/progress": "progress.html", "/progress.html": "progress.html",
+                "/summary": "summary.html", "/summary.html": "summary.html"}.get(parsed.path)
         if page:
             path = DASHBOARD_DIR / page
             if not path.exists():
@@ -309,7 +423,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self._denied():
             return
         post_path = urlparse(self.path).path
-        if post_path not in ("/api/action", "/api/chat"):
+        if post_path not in ("/api/action", "/api/chat", "/api/summary"):
             self.send_error(404)
             return
 
@@ -333,6 +447,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
         if post_path == "/api/chat":
             self._chat(repo, req.get("messages"))
+            return
+        if post_path == "/api/summary":
+            self._summary(req.get("date"))
             return
         if action == "create_issue":
             self._create_issue(repo, req.get("title"), req.get("body"), req.get("label"))
@@ -392,6 +509,23 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._json(502, {"error": str(e)})
         finally:
             CHAT_SLOTS.release()
+
+    def _summary(self, day):
+        day = valid_day(day)
+        if not day:
+            self._json(400, {"error": "日付が不正です (今日から%d日前まで)" % SUMMARY_DAYS})
+            return
+        if not SUMMARY_SLOT.acquire(blocking=False):
+            self._json(429, {"error": "ほかの日報をまとめている最中です。少し待ってください"})
+            return
+        try:
+            self._json(200, write_summary(day, activity(day)))
+        except subprocess.TimeoutExpired:
+            self._json(504, {"error": "時間内にまとめ終わりませんでした"})
+        except Exception as e:
+            self._json(502, {"error": str(e)})
+        finally:
+            SUMMARY_SLOT.release()
 
     def _add_repo(self, repo, create, public):
         # 登録は許可リストを広げる操作なので、許可リストでは絞れない。
@@ -461,6 +595,7 @@ with Server(("127.0.0.1", PORT), Handler) as httpd:
     print("   メトリクス : http://localhost:%d/" % PORT)
     print("   レビュー   : http://localhost:%d/review" % PORT)
     print("   進捗       : http://localhost:%d/progress" % PORT)
+    print("   日報       : http://localhost:%d/summary" % PORT)
     print("   相談       : http://localhost:%d/chat" % PORT)
     for h in sorted(REMOTE_HOSTS):
         print("   Tailscale  : https://%s/ (許可: %s)" % (h, " ".join(sorted(ALLOWED_LOGINS)) or "なし"))
@@ -479,6 +614,8 @@ cp "$HARNESS_ROOT/web/progress.html" "$DASHBOARD_DIR/progress.html" \
   || harness_die "$HARNESS_ROOT/web/progress.html が見つかりません"
 cp "$HARNESS_ROOT/web/chat.html" "$DASHBOARD_DIR/chat.html" \
   || harness_die "$HARNESS_ROOT/web/chat.html が見つかりません"
+cp "$HARNESS_ROOT/web/summary.html" "$DASHBOARD_DIR/summary.html" \
+  || harness_die "$HARNESS_ROOT/web/summary.html が見つかりません"
 
 # チャット欄が読む clone は nightly と同じ場所 (config.sh の REPOS_DIR)
 CHAT_REPOS_DIR=$(
@@ -491,6 +628,7 @@ CHAT_REPOS_DIR=$(
 COLLECT_SCRIPT="$(command -v harness-collect-metrics || echo "$HARNESS_ROOT/bin/harness-collect-metrics.sh")"
 REVIEW_SCRIPT="$HARNESS_ROOT/bin/harness-review-data.sh"
 PROGRESS_SCRIPT="$HARNESS_ROOT/bin/harness-progress-data.sh"
+ACTIVITY_SCRIPT="$HARNESS_ROOT/bin/harness-activity-data.sh"
 REPO_SCRIPT="$HARNESS_ROOT/bin/harness-repo.sh"
 
 # 画面から GitHub を操作できるので、同じ localhost の別ページから
@@ -538,6 +676,8 @@ DASHBOARD_DIR="$DASHBOARD_DIR" \
 COLLECT_SCRIPT="$COLLECT_SCRIPT" \
 REVIEW_SCRIPT="$REVIEW_SCRIPT" \
 PROGRESS_SCRIPT="$PROGRESS_SCRIPT" \
+ACTIVITY_SCRIPT="$ACTIVITY_SCRIPT" \
+SUMMARY_DIR="${HARNESS_SUMMARY_DIR:-$HARNESS_DIR/summaries}" \
 REPO_SCRIPT="$REPO_SCRIPT" \
 CHAT_REPOS_DIR="$CHAT_REPOS_DIR" \
 CHAT_MODEL="${HARNESS_CHAT_MODEL:-sonnet}" \
