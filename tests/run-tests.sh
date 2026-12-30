@@ -1317,7 +1317,15 @@ if should_run "preview"; then
     cd "$t/src" || exit 1
     mkdir -p .harness
     echo '<h1>main の画面</h1>' > index.html
-    printf '%s\n' '{"kind":"web","build":["echo built > built.txt"],"start":"exec python3 -m http.server $PORT --bind 127.0.0.1"}' > .harness/preview.json
+    # python3 -m http.server は bind のたびに名前を逆引きし、環境によって 35 秒止まる。
+    # テストのアプリは逆引きしない TCPServer で立てる
+    cat > app.py << 'APP'
+import http.server, os, socketserver
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.TCPServer(("127.0.0.1", int(os.environ["PORT"])),
+                       http.server.SimpleHTTPRequestHandler).serve_forever()
+APP
+    printf '%s\n' '{"kind":"web","build":["echo built > built.txt"],"start":"exec python3 app.py"}' > .harness/preview.json
     git add -A && git -c user.email=a@b -c user.name=t commit -qm init
     git checkout -q -b feature
     echo '<h1>PR の画面</h1>' > index.html

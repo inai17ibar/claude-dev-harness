@@ -632,6 +632,12 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     # launchd の KeepAlive で再起動したとき、直前のソケットが残っていても bind できるように
     allow_reuse_address = True
 
+    def server_bind(self):
+        # HTTPServer は bind のたびに socket.getfqdn() で逆引きする。名前解決の
+        # 設定によってはこれが 35 秒かかり、その間 listen しない (Mac mini で実測)
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 with Server(("127.0.0.1", PORT), Handler) as httpd:
     print("🚀 Harness Dashboard", flush=True)
