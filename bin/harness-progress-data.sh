@@ -27,9 +27,9 @@ HARNESS_ROOT=$(cd -P "$(dirname "$_harness_self")/.." && pwd)
 harness_require gh
 harness_require python3
 
+# 0 件でも空の一覧を返す (画面の「リポジトリを追加」から最初の1つを登録できるように)
 # shellcheck disable=SC2046
 set -- $("$HARNESS_ROOT/bin/harness-review-data.sh" --repos "$@")
-[ $# -gt 0 ] || harness_die "対象リポジトリを決められません"
 
 NIGHTLY_DIR="$HARNESS_DIR/nightly" exec python3 -c '
 import json, os, re, subprocess, sys, time

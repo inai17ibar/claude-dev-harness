@@ -978,6 +978,79 @@ EOF
   rm -rf "$t"
 fi
 
+# ---- リポジトリの登録 -----------------------------------------------------
+group "harness-repo — リポジトリを登録する"
+# 登録簿 (repos.txt) に足し、ラベルを作り、clone する。config.sh は書き換えない。
+# nightly・朝のまとめ・画面は config.sh の REPOS と登録簿を合わせて見る。
+if should_run "harness-repo"; then
+  t=$(mktemp -d)
+  mkdir -p "$t/bin" "$t/h/nightly"
+  printf 'REPOS=(\n  "a/b"   # 人が書いた行\n)\nREPOS_DIR="%s/repos"\n' "$t" > "$t/h/nightly/config.sh"
+  cp "$t/h/nightly/config.sh" "$t/config.orig"
+  cat > "$t/bin/gh" << EOF
+#!/bin/bash
+case "\$*" in
+  "repo view o/ro "*) echo '{"nameWithOwner":"o/ro","viewerPermission":"READ","url":"u"}' ;;
+  "repo view O/r "*|"repo view o/r "*) echo '{"nameWithOwner":"o/r","viewerPermission":"WRITE","url":"https://github.com/o/r"}' ;;
+  "repo view o/new "*)
+    [ -f "$t/created" ] || exit 1
+    echo '{"nameWithOwner":"o/new","viewerPermission":"ADMIN","url":"u"}' ;;
+  "repo create"*) printf '%s\n' "\$@" > "$t/create.args"; touch "$t/created" ;;
+  "label create"*) echo "\$3" >> "$t/labels" ;;
+  "repo clone"*) mkdir -p "\$4/.git" ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod +x "$t/bin/gh"
+  hr() { PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-repo.sh" "$@" 2>"$t/err"; }
+
+  assert_eq "o/r" "$(hr add O/r)" "GitHub 側の正式名 (大文字小文字) で登録する"
+  assert_eq "o/r" "$(cat "$t/h/repos.txt")" "登録簿に足す"
+  assert_eq "6" "$(grep -c . "$t/labels")" "harness が使うラベルを6つ用意する"
+  if [ -d "$t/repos/r/.git" ]; then ok "nightly と同じ場所に clone する"; else ng "nightly と同じ場所に clone する"; fi
+  hr add o/r >/dev/null
+  assert_eq "1" "$(grep -c . "$t/h/repos.txt")" "2回登録しても重複しない"
+  if cmp -s "$t/config.orig" "$t/h/nightly/config.sh"; then ok "config.sh は書き換えない"; else ng "config.sh は書き換えない"; fi
+  assert_eq "a/b	(config.sh)|o/r" "$(hr list | paste -sd '|' -)" "一覧は config.sh の REPOS と登録簿を合わせる"
+  assert_eq "a/b o/r" "$(CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-review-data.sh" --repos | paste -sd ' ' -)" \
+    "画面の対象も同じ集合になる"
+  assert_eq "a/b o/r" "$(CLAUDE_HARNESS_DIR="$t/h" bash -c '. "$1/lib/common.sh"; harness_repo_list a/b o/r a/b' _ "$ROOT" | paste -sd ' ' -)" \
+    "harness_repo_list は重複を除き、引数を先に並べる"
+
+  if hr add o/ro >/dev/null; then ng "push できないリポジトリは登録しない"; else ok "push できないリポジトリは登録しない"; fi
+  if hr add o/new >/dev/null; then ng "GitHub に無いリポジトリは --create なしでは登録しない"; else ok "GitHub に無いリポジトリは --create なしでは登録しない"; fi
+  assert_eq "o/new" "$(hr add o/new --create)" "--create で GitHub に作ってから登録する"
+  assert_eq "1" "$(grep -cx -- '--private' "$t/create.args")" "作るときは既定で private"
+  if hr add 'bad name' >/dev/null || hr add 'o/..' >/dev/null; then ng "owner/repo の形でない名前は弾く"; else ok "owner/repo の形でない名前は弾く"; fi
+
+  hr remove o/r
+  assert_eq "o/new" "$(cat "$t/h/repos.txt")" "remove で登録簿から外す"
+  if hr remove a/b; then ng "config.sh に書かれたものは remove で消さない"; else ok "config.sh に書かれたものは remove で消さない"; fi
+
+  # 画面からの登録: トークン必須、登録したらすぐ操作の対象になる
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" HARNESS_DASHBOARD_DIR="$t/h/dashboard" \
+    HARNESS_DASHBOARD_HOSTS="mini.example.ts.net" HARNESS_DASHBOARD_LOGINS="me@example.com" \
+    "$ROOT/bin/harness-dashboard.sh" "$port" >"$t/out.log" 2>&1 &
+  srv=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break
+    sleep 0.5
+  done
+  tok=$(curl -s "http://127.0.0.1:$port/progress" | sed -n 's/.*const TOKEN = "\([0-9a-f]*\)".*/\1/p')
+  assert_nonempty "$tok" "進捗画面にもトークンが埋め込まれる"
+  add() { curl -s -o "$t/res" -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+    ${2:+-H "X-Harness-Token: $2"} -d "{\"action\":\"add_repo\",\"repo\":\"$1\"}" "http://127.0.0.1:$port/api/action"; }
+  assert_eq "403" "$(add o/r)" "トークンが無ければ登録しない"
+  assert_eq "400" "$(add 'o/r;id' "$tok")" "形の不正な名前は harness-repo に渡さない"
+  assert_eq "200" "$(add o/r "$tok")" "画面から登録できる"
+  assert_eq "1" "$(curl -s "http://127.0.0.1:$port/chat" | grep -c '"o/r"')" \
+    "登録したリポジトリは再起動なしで相談・操作の対象になる"
+  kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
+  unset -f hr add
+  rm -rf "$t"
+fi
+
 # ---- 進捗画面のデータ -----------------------------------------------------
 group "harness-progress-data — Issue が今どこにいるか"
 # GitHub の状態と nightly のログを突き合わせる。gh は PATH の偽物で差し替え、

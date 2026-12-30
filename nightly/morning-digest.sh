@@ -38,7 +38,7 @@ if [ -f "$CONFIG_FILE" ]; then
   . "$CONFIG_FILE"
 fi
 # shellcheck disable=SC2128
-REPO_LIST=$(printf '%s ' ${REPOS[@]+"${REPOS[@]}"})
+REPO_LIST=$(harness_repo_list ${REPOS[@]+"${REPOS[@]}"} | tr '\n' ' ')
 [ -n "${REPO_LIST// /}" ] || { echo "REPOS が未設定です ($CONFIG_FILE)" >&2; exit 2; }
 
 DRY_RUN=false

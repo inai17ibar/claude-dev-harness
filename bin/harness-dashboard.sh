@@ -43,6 +43,7 @@ import socketserver
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -52,7 +53,24 @@ COLLECT_SCRIPT = os.environ["COLLECT_SCRIPT"]
 REVIEW_SCRIPT = os.environ["REVIEW_SCRIPT"]
 PROGRESS_SCRIPT = os.environ["PROGRESS_SCRIPT"]
 TOKEN = os.environ["UI_TOKEN"]
-ALLOWED_REPOS = set(filter(None, os.environ.get("ALLOWED_REPOS", "").split()))
+REPO_SCRIPT = os.environ["REPO_SCRIPT"]
+# 操作してよいリポジトリ。画面から登録できるので、起動時に固定せず数秒ごとに読み直す
+_allowed = {"at": 0.0, "repos": set(filter(None, os.environ.get("ALLOWED_REPOS", "").split()))}
+_allowed_lock = threading.Lock()
+
+
+def allowed_repos(refresh=False):
+    with _allowed_lock:
+        if refresh or time.time() - _allowed["at"] > 10:
+            try:
+                r = subprocess.run([REVIEW_SCRIPT, "--repos"], capture_output=True,
+                                   text=True, timeout=20)
+                if r.returncode == 0:
+                    _allowed["repos"] = set(r.stdout.split())
+                    _allowed["at"] = time.time()
+            except subprocess.TimeoutExpired:
+                pass
+        return set(_allowed["repos"])
 # tailscale serve 経由で開くときのホスト名と、開いてよい Tailscale のユーザー。
 # サーバーは 127.0.0.1 にしか bind しないので、外から届くのは tailscale serve が
 # 中継したものだけ。中継されたリクエストには Host にこの名前が入り、
@@ -181,7 +199,7 @@ def run_chat(repo, messages):
 
 def valid_repo(repo):
     return isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo) \
-        and repo in ALLOWED_REPOS
+        and repo in allowed_repos()
 
 
 # 画面から実行してよい操作だけを並べる。ここに無いものは弾く。
@@ -267,7 +285,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # レビュー画面はトークンを埋め込んで返す。localhost で開いている
         # 別ページから勝手に操作されないようにするため。
         page = {"/review": "review.html", "/review.html": "review.html",
-                "/chat": "chat.html", "/chat.html": "chat.html"}.get(parsed.path)
+                "/chat": "chat.html", "/chat.html": "chat.html",
+                "/progress": "progress.html", "/progress.html": "progress.html"}.get(parsed.path)
         if page:
             path = DASHBOARD_DIR / page
             if not path.exists():
@@ -275,7 +294,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return
             html = (path.read_text(encoding="utf-8")
                     .replace("__UI_TOKEN__", TOKEN)
-                    .replace("__REPOS_JSON__", json.dumps(sorted(ALLOWED_REPOS))))
+                    .replace("__REPOS_JSON__", json.dumps(sorted(allowed_repos()))))
             body = html.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -283,9 +302,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-
-        if parsed.path == "/progress":
-            self.path = "/progress.html"
 
         super().do_GET()
 
@@ -321,6 +337,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if action == "create_issue":
             self._create_issue(repo, req.get("title"), req.get("body"), req.get("label"))
             return
+        if action == "add_repo":
+            self._add_repo(repo, req.get("create") is True, req.get("public") is True)
+            return
 
         if action not in ACTIONS:
             self._json(400, {"error": "不明な操作: %s" % action})
@@ -329,7 +348,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
             self._json(400, {"error": "リポジトリ名が不正です"})
             return
-        if repo not in ALLOWED_REPOS:
+        if repo not in allowed_repos():
             self._json(403, {"error": "対象外のリポジトリ: %s" % repo})
             return
         if not isinstance(number, int) or number <= 0:
@@ -373,6 +392,29 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._json(502, {"error": str(e)})
         finally:
             CHAT_SLOTS.release()
+
+    def _add_repo(self, repo, create, public):
+        # 登録は許可リストを広げる操作なので、許可リストでは絞れない。
+        # 名前の形を確かめ、あとは harness-repo add が GitHub 側の権限 (push できるか) を見る
+        if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) \
+                or repo.split("/")[1] in (".", ".."):
+            self._json(400, {"error": "owner/repo の形で書いてください"})
+            return
+        args = [REPO_SCRIPT, "add", repo]
+        if create:
+            args += ["--create", "--public" if public else "--private"]
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            self._json(504, {"error": "登録がタイムアウトしました (clone に時間がかかっている可能性があります)"})
+            return
+        log = re.sub(r"\x1b\[[0-9;]*m", "", r.stderr or "").strip()
+        if r.returncode == 0:
+            name = (r.stdout or "").strip().splitlines()[-1:] or [repo]
+            allowed_repos(refresh=True)
+            self._json(200, {"ok": True, "repo": name[0], "log": log[-1500:]})
+        else:
+            self._json(400, {"ok": False, "error": log[-400:] or "登録できませんでした"})
 
     def _create_issue(self, repo, title, body, label):
         if not valid_repo(repo):
@@ -449,15 +491,18 @@ CHAT_REPOS_DIR=$(
 COLLECT_SCRIPT="$(command -v harness-collect-metrics || echo "$HARNESS_ROOT/bin/harness-collect-metrics.sh")"
 REVIEW_SCRIPT="$HARNESS_ROOT/bin/harness-review-data.sh"
 PROGRESS_SCRIPT="$HARNESS_ROOT/bin/harness-progress-data.sh"
+REPO_SCRIPT="$HARNESS_ROOT/bin/harness-repo.sh"
 
 # 画面から GitHub を操作できるので、同じ localhost の別ページから
 # 勝手に叩かれないよう、起動ごとのトークンを要求する。
 UI_TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 ALLOWED_REPOS=$("$REVIEW_SCRIPT" --repos 2>/dev/null | tr '\n' ' ')
-[ -n "$(printf '%s' "$ALLOWED_REPOS" | tr -d ' ')" ] \
-  || harness_die "対象リポジトリを決められません。$HARNESS_DIR/repos.txt に1行1リポジトリで書いてください"
-
-echo "   対象リポジトリ: $ALLOWED_REPOS"
+# 空でも起動する (進捗画面の「リポジトリを追加」から最初の1つを登録できる)
+if [ -n "$(printf '%s' "$ALLOWED_REPOS" | tr -d ' ')" ]; then
+  echo "   対象リポジトリ: $ALLOWED_REPOS"
+else
+  echo "   対象リポジトリ: まだありません (harness-repo add owner/repo か、進捗画面から登録)"
+fi
 
 # Tailscale 経由で開けるようにする。名前と持ち主は tailscale から取るので、
 # 普段は設定不要。tailscale が無い・止まっているときは localhost だけになる。
@@ -493,6 +538,7 @@ DASHBOARD_DIR="$DASHBOARD_DIR" \
 COLLECT_SCRIPT="$COLLECT_SCRIPT" \
 REVIEW_SCRIPT="$REVIEW_SCRIPT" \
 PROGRESS_SCRIPT="$PROGRESS_SCRIPT" \
+REPO_SCRIPT="$REPO_SCRIPT" \
 CHAT_REPOS_DIR="$CHAT_REPOS_DIR" \
 CHAT_MODEL="${HARNESS_CHAT_MODEL:-sonnet}" \
 UI_TOKEN="$UI_TOKEN" \

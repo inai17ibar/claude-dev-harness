@@ -147,8 +147,9 @@ fi
 
 # config.sh は REPOS=( ... ) の配列でも REPOS="a b" の文字列でも書ける。
 # bash 3.2 では空配列を "${REPOS[@]}" で展開すると set -u で落ちるため文字列に正規化する。
+# harness-repo add で登録したもの (repos.txt) も合わせる。
 # shellcheck disable=SC2128
-REPO_LIST=$(printf '%s ' ${REPOS[@]+"${REPOS[@]}"})
+REPO_LIST=$(harness_repo_list ${REPOS[@]+"${REPOS[@]}"} | tr '\n' ' ')
 # shellcheck disable=SC2086
 set -- $REPO_LIST
 REPO_COUNT=$#

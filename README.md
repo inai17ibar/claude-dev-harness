@@ -150,6 +150,33 @@ REVIEW: 要確認 3件
 精度が上がるためです。読むだけのはずなので、**終わったあとに worktree が変わっていないか
 必ず確認し、変わっていれば元に戻します**。
 
+### harness-repo — リポジトリを登録する
+
+新しいプロジェクトやリポジトリを harness に任せるときは、常時稼働マシンで1行です。
+ダッシュボードの進捗画面（`/progress`）の「＋ リポジトリを追加」からも同じことができます
+（iPhone からも可）。
+
+```bash
+harness-repo add inai17ibar/new-app            # 既にある GitHub リポジトリを登録
+harness-repo add inai17ibar/new-app --create   # GitHub に private で作ってから登録
+harness-repo list                              # 登録済み (config.sh の分には印が付く)
+harness-repo remove inai17ibar/new-app         # 登録を外す (GitHub と clone はそのまま)
+```
+
+登録すると次のことをします。
+
+1. GitHub にあるか、あなたが push できるかを確かめます（エージェントがブランチを作れないものは登録しません）
+2. harness が使うラベル（`automation` `idea` `review-pending` `review-findings` `needs-attention` `needs-device-check`）を作ります。既にあるものは変えません
+3. 登録簿 `~/.claude-harness/repos.txt` に足します
+4. nightly と同じ場所（`config.sh` の `REPOS_DIR`）に clone します。チャット欄がすぐにコードを読めるようにするためです
+
+次の nightly から `automation` の Issue を実装し、朝のまとめ・進捗・レビュー・相談の各画面にも出ます。
+ダッシュボードの再起動は要りません。続けて `/chat` で相談すれば、最初の Issue まで画面だけで作れます。
+
+nightly・朝のまとめ・ダッシュボードは、`config.sh` の `REPOS` と `repos.txt` を合わせたものを対象にします。
+`config.sh` は人が書くファイルなので、`harness-repo` は書き換えません。
+自動マージさせたいリポジトリには、`templates/auto-merge.yml` を `.github/workflows/` に置いてください（これは手で行います）。
+
 ### ccx-run — N 回実行してベストを選ぶ
 
 ```bash
@@ -182,7 +209,7 @@ Issue を自動で実装し PR を作ります。ノート PC には入れない
 
 ```bash
 cp nightly/config.example.sh ~/.claude-harness/nightly/config.sh
-vi ~/.claude-harness/nightly/config.sh   # REPOS を書く
+vi ~/.claude-harness/nightly/config.sh   # REPOS を書く (あとから増やすときは harness-repo add)
 ./launchd/install.sh --dry-run           # 生成される plist を確認
 ./launchd/install.sh
 ```
