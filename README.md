@@ -317,6 +317,12 @@ harness-collect-metrics | jq .summary
 |---|---|
 | `/` | 実行数・成功率・最近の実行ログ |
 | `/review` | **レビュー画面。** 要対応の PR / レビュー待ち / idea バックログを一覧し、画面から操作できる |
+| `/progress` | **リポジトリ別の進捗。** automation の Issue が今どこにいるか（実行中・詰まり・確認待ち・自動で進行中・順番待ち）と、直近7日のマージ、idea の数、nightly の状態（実行中 / ログイン切れ / 3回連続失敗で停止） |
+
+進捗画面は GitHub の状態と nightly のログ（`~/.claude-harness/nightly/logs/run-*.log`）を
+突き合わせます。GitHub だけでは「エージェントが今書いている最中」と「失敗して止まった」が
+区別できないためです。失敗した Issue には、直近の nightly で何が原因だったか
+（ログイン切れ・使用量上限・時間切れ・どの段階か）を添えます。読むだけの画面で、操作はしません。
 
 レビュー画面からできる操作は4つだけです。
 
@@ -340,7 +346,7 @@ launchd/install.sh                                                     # com.har
 tailscale serve --bg --https=443 http://127.0.0.1:8766
 ```
 
-`https://<マシン名>.<tailnet>.ts.net/` と `/review` を、MacBook のブラウザや iPhone の
+`https://<マシン名>.<tailnet>.ts.net/` と `/review`・`/progress` を、MacBook のブラウザや iPhone の
 Safari（Tailscale アプリを入れた状態）で開けます。iPhone では共有メニューから
 「ホーム画面に追加」しておくとアプリのように開けます。
 

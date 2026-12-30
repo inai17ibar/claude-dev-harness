@@ -48,6 +48,7 @@ PORT = int(os.environ.get("PORT", "8765"))
 DASHBOARD_DIR = Path(os.environ["DASHBOARD_DIR"])
 COLLECT_SCRIPT = os.environ["COLLECT_SCRIPT"]
 REVIEW_SCRIPT = os.environ["REVIEW_SCRIPT"]
+PROGRESS_SCRIPT = os.environ["PROGRESS_SCRIPT"]
 TOKEN = os.environ["UI_TOKEN"]
 ALLOWED_REPOS = set(filter(None, os.environ.get("ALLOWED_REPOS", "").split()))
 # tailscale serve 経由で開くときのホスト名と、開いてよい Tailscale のユーザー。
@@ -141,9 +142,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self.send_error(504, "collect timeout")
             return
 
-        if parsed.path == "/api/review":
+        if parsed.path in ("/api/review", "/api/progress"):
+            script = REVIEW_SCRIPT if parsed.path == "/api/review" else PROGRESS_SCRIPT
             try:
-                r = subprocess.run([REVIEW_SCRIPT], capture_output=True,
+                r = subprocess.run([script], capture_output=True,
                                    text=True, timeout=120)
                 if r.returncode == 0 and r.stdout.strip():
                     self.send_response(200)
@@ -172,6 +174,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+
+        if parsed.path == "/progress":
+            self.path = "/progress.html"
 
         super().do_GET()
 
@@ -237,6 +242,7 @@ with Server(("127.0.0.1", PORT), Handler) as httpd:
     print("🚀 Harness Dashboard", flush=True)
     print("   メトリクス : http://localhost:%d/" % PORT)
     print("   レビュー   : http://localhost:%d/review" % PORT)
+    print("   進捗       : http://localhost:%d/progress" % PORT)
     for h in sorted(REMOTE_HOSTS):
         print("   Tailscale  : https://%s/ (許可: %s)" % (h, " ".join(sorted(ALLOWED_LOGINS)) or "なし"))
     print("   停止: Ctrl+C", flush=True)
@@ -250,9 +256,12 @@ cp "$HARNESS_ROOT/web/index.html" "$DASHBOARD_DIR/index.html" \
   || harness_die "$HARNESS_ROOT/web/index.html が見つかりません"
 cp "$HARNESS_ROOT/web/review.html" "$DASHBOARD_DIR/review.html" \
   || harness_die "$HARNESS_ROOT/web/review.html が見つかりません"
+cp "$HARNESS_ROOT/web/progress.html" "$DASHBOARD_DIR/progress.html" \
+  || harness_die "$HARNESS_ROOT/web/progress.html が見つかりません"
 
 COLLECT_SCRIPT="$(command -v harness-collect-metrics || echo "$HARNESS_ROOT/bin/harness-collect-metrics.sh")"
 REVIEW_SCRIPT="$HARNESS_ROOT/bin/harness-review-data.sh"
+PROGRESS_SCRIPT="$HARNESS_ROOT/bin/harness-progress-data.sh"
 
 # 画面から GitHub を操作できるので、同じ localhost の別ページから
 # 勝手に叩かれないよう、起動ごとのトークンを要求する。
@@ -296,6 +305,7 @@ PORT="$PORT" \
 DASHBOARD_DIR="$DASHBOARD_DIR" \
 COLLECT_SCRIPT="$COLLECT_SCRIPT" \
 REVIEW_SCRIPT="$REVIEW_SCRIPT" \
+PROGRESS_SCRIPT="$PROGRESS_SCRIPT" \
 UI_TOKEN="$UI_TOKEN" \
 ALLOWED_REPOS="$ALLOWED_REPOS" \
 REMOTE_HOSTS="$REMOTE_HOSTS" \
