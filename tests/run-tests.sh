@@ -1020,6 +1020,9 @@ EOF
   chmod +x "$t/bin/gh"
   hr() { PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-repo.sh" "$@" 2>"$t/err"; }
 
+  # 登録簿がまだ無いとき (config.sh の REPOS だけのとき) も成功で終わる
+  if hr list >/dev/null; then ok "登録簿が無くても list は成功で終わる"; else ng "登録簿が無くても list は成功で終わる"; fi
+
   assert_eq "o/r" "$(hr add O/r)" "GitHub 側の正式名 (大文字小文字) で登録する"
   assert_eq "o/r" "$(cat "$t/h/repos.txt")" "登録簿に足す"
   assert_eq "6" "$(grep -c . "$t/labels")" "harness が使うラベルを6つ用意する"

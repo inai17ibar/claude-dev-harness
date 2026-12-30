@@ -26,7 +26,8 @@ HARNESS_REPOS_FILE="$HARNESS_DIR/repos.txt"
 harness_repo_list() {
   {
     [ $# -gt 0 ] && printf '%s\n' "$@"
-    [ -f "$HARNESS_REPOS_FILE" ] && sed 's/#.*//; s/[[:space:]]//g' "$HARNESS_REPOS_FILE"
+    # 登録簿が無いのは普通のこと。[ -f ] の失敗を関数の戻り値にしない (pipefail で失敗扱いになる)
+    if [ -f "$HARNESS_REPOS_FILE" ]; then sed 's/#.*//; s/[[:space:]]//g' "$HARNESS_REPOS_FILE"; fi
   } | awk 'NF && !seen[$0]++'
 }
 
