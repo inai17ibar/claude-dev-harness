@@ -65,6 +65,8 @@
   .repo h2 { font-size: 16px; margin: 0; font-family: var(--mono); font-weight: 600; }
   .repo h2 a { color: inherit; text-decoration: none; }
   .repo h2 a:hover { color: var(--act); }
+  .repo h2 .ask { font-family: var(--sans); font-size: 12.5px; font-weight: 400; color: var(--act);
+                  margin-left: 12px; }
   .repo.idle { padding-bottom: 12px; }
   .repo .err { color: var(--stop); font-size: 13px; margin-top: 6px; }
 
@@ -119,7 +121,7 @@
 
   <header>
     <h1>Harness Progress</h1>
-    <span class="nav"><a href="/review">レビュー →</a><a href="/">メトリクス →</a></span>
+    <span class="nav"><a href="/chat">相談 →</a><a href="/review">レビュー →</a><a href="/">メトリクス →</a></span>
     <span class="meta" id="meta"></span>
   </header>
   <button id="reload">再読み込み</button>
@@ -216,6 +218,9 @@ function repoCard(r) {
   card.dataset.repo = r.repo;
   const h = el("h2");
   h.append(link(`https://github.com/${r.repo}`, r.repo));
+  const ask = el("a", "ask", "相談する →");
+  ask.href = "/chat#" + r.repo;
+  h.append(ask);
   card.append(h);
   if (r.error) {
     card.append(el("div", "err", "取得できませんでした: " + r.error));

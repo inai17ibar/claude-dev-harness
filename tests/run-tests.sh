@@ -902,6 +902,82 @@ CFG
   rm -rf "$t"
 fi
 
+# ---- チャット欄 -----------------------------------------------------------
+group "harness-dashboard — チャット欄から Issue を作る"
+# claude にはファイルを読む道具しか渡さないこと、Issue を作るのはトークン付きの
+# 明示的な操作だけで、ラベルは idea / automation に限ることを確かめる。
+if should_run "dashboard-chat"; then
+  t=$(mktemp -d)
+  mkdir -p "$t/bin" "$t/h"
+  echo "o/r" > "$t/h/repos.txt"
+  cat > "$t/bin/claude" << EOF
+#!/bin/bash
+printf '%s\n' "\$@" > "$t/claude.args"
+cat > "$t/claude.stdin"
+if [ -f "$t/auth-broken" ]; then echo 'Failed to authenticate: OAuth session expired'; exit 0; fi
+python3 -c 'import json; print(json.dumps({"is_error": False, "total_cost_usd": 0.01,
+  "result": "下書きです。\n\n\`\`\`issue-draft\n{\"title\": \"週表示\", \"body\": \"## やること\\\\n- 追加\"}\n\`\`\`"}))'
+EOF
+  cat > "$t/bin/gh" << EOF
+#!/bin/bash
+case "\$*" in
+  "issue create"*) printf '%s\n' "\$@" > "$t/gh.args"; cat > "$t/gh.stdin"; echo "https://github.com/o/r/issues/99" ;;
+  *) echo '[]' ;;
+esac
+EOF
+  chmod +x "$t/bin/claude" "$t/bin/gh"
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" HARNESS_DASHBOARD_DIR="$t/h/dashboard" \
+    HARNESS_DASHBOARD_HOSTS="mini.example.ts.net" HARNESS_DASHBOARD_LOGINS="me@example.com" \
+    "$ROOT/bin/harness-dashboard.sh" "$port" >"$t/out.log" 2>&1 &
+  srv=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break
+    sleep 0.5
+  done
+  page=$(curl -s "http://127.0.0.1:$port/chat")
+  tok=$(printf '%s' "$page" | sed -n 's/.*const TOKEN = "\([0-9a-f]*\)".*/\1/p')
+  assert_nonempty "$tok" "チャット画面には起動ごとのトークンが埋め込まれる"
+  assert_eq "1" "$(printf '%s' "$page" | grep -c 'const REPOS = \["o/r"\];')" "選べるリポジトリは許可リストのもの"
+
+  post() {  # post <path> <json> [token]
+    curl -s -w '\n%{http_code}' -X POST -H "Content-Type: application/json" \
+      ${3:+-H "X-Harness-Token: $3"} -d "$2" "http://127.0.0.1:$port$1"
+  }
+  msg='{"repo":"o/r","messages":[{"role":"user","text":"週表示がほしい"}]}'
+  assert_eq "403" "$(post /api/chat "$msg" | tail -1)" "トークンが無ければ claude を呼ばない"
+  assert_eq "403" "$(post /api/chat '{"repo":"x/y","messages":[{"role":"user","text":"a"}]}' "$tok" | tail -1)" \
+    "許可リストに無いリポジトリでは呼ばない"
+  res=$(post /api/chat "$msg" "$tok")
+  assert_eq "200" "$(printf '%s' "$res" | tail -1)" "トークンがあれば返事が来る"
+  body=$(printf '%s' "$res" | sed '$d')
+  assert_eq "週表示" "$(printf '%s' "$body" | jq -r '.draft.title')" "返事の最後の下書きを取り出す"
+  assert_eq "下書きです。" "$(printf '%s' "$body" | jq -r '.reply')" "下書きのブロックは返事の本文から外す"
+  assert_eq "Read,Grep,Glob" "$(grep -A1 '^--tools$' "$t/claude.args" | tail -1)" \
+    "claude にはファイルを読む道具しか渡さない"
+  assert_eq "1" "$(grep -c '^--strict-mcp-config$' "$t/claude.args")" "MCP サーバーも使わせない"
+  assert_eq "1" "$(grep -c '週表示がほしい' "$t/claude.stdin")" "会話は引数ではなく stdin で渡す"
+
+  touch "$t/auth-broken"
+  res=$(post /api/chat "$msg" "$tok")
+  assert_eq "1" "$(printf '%s' "$res" | grep -c 'ログインが切れています')" "ログイン切れはそう伝える"
+  rm -f "$t/auth-broken"
+
+  issue() { post /api/action "{\"action\":\"create_issue\",\"repo\":\"o/r\",$1}" "$tok" | tail -1; }
+  assert_eq "400" "$(issue '"title":"a","body":"b","label":"bug"')" "ラベルは idea / automation だけ"
+  assert_eq "400" "$(issue '"title":"a\nb","body":"b","label":"idea"')" "タイトルは1行だけ"
+  assert_eq "403" "$(post /api/action '{"action":"create_issue","repo":"o/r","title":"a","body":"b","label":"idea"}' | tail -1)" \
+    "トークンが無ければ Issue を作らない"
+  assert_eq "200" "$(issue '"title":"--help","body":"本文 $(id)","label":"automation"')" "下書きから Issue を作れる"
+  assert_eq "1" "$(grep -c '^--title=--help$' "$t/gh.args")" "タイトルは --title=値 で渡る (- で始まってもオプション扱いされない)"
+  assert_eq "1" "$(grep -c '^--label=automation$' "$t/gh.args")" "選んだラベルが付く"
+  assert_eq "1" "$(grep -c '^本文 \$(id)$' "$t/gh.stdin")" "本文は stdin で渡り、シェルを通らない"
+
+  kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
+  unset -f post issue
+  rm -rf "$t"
+fi
+
 # ---- 進捗画面のデータ -----------------------------------------------------
 group "harness-progress-data — Issue が今どこにいるか"
 # GitHub の状態と nightly のログを突き合わせる。gh は PATH の偽物で差し替え、

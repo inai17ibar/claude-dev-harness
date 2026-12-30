@@ -319,6 +319,17 @@ harness-collect-metrics | jq .summary
 | `/review` | **レビュー画面。** 要対応の PR / レビュー待ち / idea バックログを一覧し、画面から操作できる |
 | `/progress` | **リポジトリ別の進捗。** automation の Issue が今どこにいるか（実行中・詰まり・確認待ち・自動で進行中・順番待ち）と、直近7日のマージ、idea の数、nightly の状態（実行中 / ログイン切れ / 3回連続失敗で停止） |
 
+| `/chat` | **相談。** リポジトリを選んで話しかけると、Claude がコードを読みながら夜間ジョブに渡す Issue の下書きを作る。直してから `idea` か `automation` を選んで作成する |
+
+チャット欄の Claude に渡すのは、ファイルを読む道具（Read / Grep / Glob）だけです。
+コードを変えたりコマンドを実行したりはせず、変更はここで作った Issue を夜間ジョブが拾って
+行います。作業ディレクトリは nightly と同じ clone（`config.sh` の `REPOS_DIR`、既定
+`~/repos/<名前>`）で、まだ clone が無いリポジトリでは、コードを読まずに答えます。
+会話はブラウザ（localStorage）にだけ残り、サーバーは覚えません。Issue を作るのは
+「Issue を作成」を押したときだけで、`automation` を選ぶと確認を挟みます。
+モデルは `env.sh` の `HARNESS_CHAT_MODEL`（既定 `sonnet`）で変えられます。
+1 往復は数セント・10〜30 秒ほどです。
+
 進捗画面は GitHub の状態と nightly のログ（`~/.claude-harness/nightly/logs/run-*.log`）を
 突き合わせます。GitHub だけでは「エージェントが今書いている最中」と「失敗して止まった」が
 区別できないためです。失敗した Issue には、直近の nightly で何が原因だったか
@@ -346,7 +357,7 @@ launchd/install.sh                                                     # com.har
 tailscale serve --bg --https=443 http://127.0.0.1:8766
 ```
 
-`https://<マシン名>.<tailnet>.ts.net/` と `/review`・`/progress` を、MacBook のブラウザや iPhone の
+`https://<マシン名>.<tailnet>.ts.net/` と `/review`・`/progress`・`/chat` を、MacBook のブラウザや iPhone の
 Safari（Tailscale アプリを入れた状態）で開けます。iPhone では共有メニューから
 「ホーム画面に追加」しておくとアプリのように開けます。
 
@@ -361,7 +372,7 @@ Safari（Tailscale アプリを入れた状態）で開けます。iPhone では
 **画面から GitHub を書き換えられるので、守りを2枚かけています。**
 サーバーは `127.0.0.1` にしか bind せず、書き込み API は起動ごとに生成する
 トークンを要求します（同じ localhost で開いている別のページから勝手に叩かれないため）。
-実行できるのは上の4操作だけで、`gh` に渡す引数はサーバー側の表から組み立てます。
+実行できるのは上の4操作と、チャット欄からの Issue 作成だけで、`gh` に渡す引数はサーバー側の表から組み立てます。
 リクエストの文字列をコマンド行に流さないので、番号やリポジトリ名に何を入れても
 別のコマンドにはなりません。
 
