@@ -16,6 +16,20 @@ CLAUDE_MODEL="${CLAUDE_MODEL:-claude-opus-5}"
 # 並行枠を占有し続けるのを防ぐ。
 AGENT_TIMEOUT="${AGENT_TIMEOUT:-3600}"
 
+# ---- 対象リポジトリ ------------------------------------------------------
+# 登録簿。harness-repo add が1行1つで書く。nightly の config.sh の REPOS と合わせて使う。
+# config.sh を機械で書き換えないために分けている (人が書いた配列やコメントを壊さない)。
+HARNESS_REPOS_FILE="$HARNESS_DIR/repos.txt"
+
+# harness_repo_list [repo...] — 引数 (config.sh の REPOS) と登録簿を合わせ、
+#   重複を除いて1行1つで出す (順番は引数が先)。行末の # 以降はコメント。
+harness_repo_list() {
+  {
+    [ $# -gt 0 ] && printf '%s\n' "$@"
+    [ -f "$HARNESS_REPOS_FILE" ] && sed 's/#.*//; s/[[:space:]]//g' "$HARNESS_REPOS_FILE"
+  } | awk 'NF && !seen[$0]++'
+}
+
 # ---- ログ ---------------------------------------------------------------
 harness_log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*" >&2; }
 harness_die() { printf '❌ %s\n' "$*" >&2; exit 1; }

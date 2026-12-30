@@ -24,10 +24,10 @@ NEEDS_ATTENTION_LABEL="${NEEDS_ATTENTION_LABEL:-needs-attention}"
 
 # 対象リポジトリの決め方 (上から順に採用)
 #   1. 引数
-#   2. $CLAUDE_HARNESS_DIR/repos.txt (1行1リポジトリ)。夜間ジョブを動かさない
-#      マシンでもレビュー画面だけ使いたいので、独立した指定を持てるようにする
-#   3. nightly の config.sh の REPOS。夜間ジョブが見ているのと同じ集合
-#   4. カレントリポジトリの origin
+#   2. nightly の config.sh の REPOS と $CLAUDE_HARNESS_DIR/repos.txt (harness-repo add が
+#      書く登録簿) を合わせたもの。夜間ジョブが見ているのと同じ集合。夜間ジョブを
+#      動かさないマシンでも、repos.txt だけ書けばレビュー画面を使える
+#   3. カレントリポジトリの origin
 repos=""
 for a in "$@"; do
   case "$a" in
@@ -36,19 +36,13 @@ for a in "$@"; do
   esac
 done
 
-if [ -z "$(printf '%s' "$repos" | tr -d ' ')" ] && [ -f "$HARNESS_DIR/repos.txt" ]; then
-  repos=$(grep -vE '^\s*(#|$)' "$HARNESS_DIR/repos.txt" | tr '\n' ' ')
-fi
-
 if [ -z "$(printf '%s' "$repos" | tr -d ' ')" ]; then
+  REPOS=""
   cfg="$HARNESS_DIR/nightly/config.sh"
-  if [ -f "$cfg" ]; then
-    REPOS=""
-    # shellcheck disable=SC1090
-    . "$cfg"
-    # shellcheck disable=SC2128
-    repos=$(printf '%s ' ${REPOS[@]+"${REPOS[@]}"})
-  fi
+  # shellcheck disable=SC1090
+  [ -f "$cfg" ] && . "$cfg"
+  # shellcheck disable=SC2128
+  repos=$(harness_repo_list ${REPOS[@]+"${REPOS[@]}"} | tr '\n' ' ')
 fi
 
 if [ -z "$(printf '%s' "$repos" | tr -d ' ')" ]; then
