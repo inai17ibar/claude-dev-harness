@@ -337,6 +337,12 @@ def make_proxy(app_port, files, meta):
             headers["Host"] = "127.0.0.1:%d" % app_port
             headers["X-Forwarded-Host"] = self.headers.get("Host", "")
             headers["X-Forwarded-Proto"] = "https"
+            # アプリには 127.0.0.1 で開かれたように見せる。Origin を確かめるアプリ
+            # (CSRF 対策) が、プレビューの URL からの POST を弾かないように。
+            # 書き換えるのはこのプレビュー自身の URL から来たものだけ。よそのサイトの
+            # Origin はそのまま渡し、アプリに弾かせる
+            if headers.get("Origin") == "https://" + self.headers.get("Host", ""):
+                headers["Origin"] = "http://127.0.0.1:%d" % app_port
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", app_port, timeout=300)
                 conn.request(self.command, self.path, body=body, headers=headers)
