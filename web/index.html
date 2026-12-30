@@ -117,7 +117,7 @@
     header { flex-direction: column; align-items: stretch; gap: 12px; padding: 16px; }
     main { padding: 16px; }
     .footer-controls { flex-wrap: wrap; }
-    .footer-controls input { flex: 1 1 100%; min-width: 0; }
+    .footer-controls select { flex: 1 1 100%; min-width: 0; }
     button { white-space: nowrap; }
   }
   .nav-link { color: var(--accent); text-decoration: none; font-size: 13px; margin-left: 12px; }
@@ -167,7 +167,7 @@
     font-family: inherit;
   }
   button:hover { background: var(--accent-dim); border-color: var(--accent); }
-  input[type=text] {
+  select, input[type=text] {
     background: var(--bg-elev);
     color: var(--text);
     border: 1px solid var(--border);
@@ -177,6 +177,12 @@
     font-family: ui-monospace, SF Mono, Menlo, monospace;
     width: 220px;
   }
+  .repo-row .name { font-family: ui-monospace, SF Mono, Menlo, monospace; }
+  .repo-row .nums { display: flex; gap: 14px; flex-wrap: wrap; justify-content: flex-end;
+                    font-variant-numeric: tabular-nums; color: var(--text-dim); }
+  .repo-row .nums b { color: var(--text); font-weight: 600; }
+  .repo-row .err { color: var(--danger); font-size: 12px; }
+  .repo-tag { color: var(--text-dim); font-family: ui-monospace, SF Mono, Menlo, monospace; font-size: 12px; }
   .progress {
     height: 4px;
     background: var(--bg-elev);
@@ -221,7 +227,9 @@
       </div>
     </div>
     <div class="footer-controls">
-      <input type="text" id="cwd-input" placeholder="リポジトリパス (任意)" />
+      <select id="repo-select" aria-label="リポジトリ" onchange="refresh()">
+        <option value="">すべてのリポジトリ</option>
+      </select>
       <button onclick="refresh()">更新</button>
       <button onclick="toggleAuto()" id="auto-btn">自動更新: ON</button>
     </div>
@@ -231,6 +239,11 @@
     <section>
       <h2>サマリー</h2>
       <div class="grid" id="summary-grid"></div>
+    </section>
+
+    <section id="repos-section">
+      <h2>リポジトリ別</h2>
+      <div class="list" id="repos-list"></div>
     </section>
 
     <section class="two-col">
@@ -249,9 +262,15 @@
 let autoRefresh = true;
 let timer = null;
 
+// 画面に差し込む文字列はすべてエスケープする (リポジトリ名も GitHub から来る値)
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const short = (repo) => repo ? repo.split("/").pop() : "?";
+let knownRepos = [];
+
 async function fetchMetrics() {
-  const cwd = document.getElementById('cwd-input').value || '';
-  const url = `/api/metrics?cwd=${encodeURIComponent(cwd)}`;
+  const repo = document.getElementById('repo-select').value || '';
+  const url = repo ? `/api/metrics?repo=${encodeURIComponent(repo)}` : '/api/metrics';
   try {
     const res = await fetch(url);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -271,20 +290,47 @@ function render(data) {
   document.getElementById('last-updated').textContent = 
     `最終更新: ${new Date(data.timestamp).toLocaleTimeString('ja-JP')}`;
   document.getElementById('repo-name').textContent = data.repo || '—';
-  
+
+  // 「すべて」で取れた一覧から選択肢を作る (選んでいるものは残す)
+  if (data.mode === 'all' && data.repos) {
+    const names = data.repos.map((r) => r.repo);
+    if (names.join() !== knownRepos.join()) {
+      knownRepos = names;
+      const sel = document.getElementById('repo-select');
+      const cur = sel.value;
+      sel.replaceChildren(new Option('すべてのリポジトリ', ''));
+      names.forEach((n) => sel.add(new Option(n, n)));
+      sel.value = names.includes(cur) ? cur : '';
+    }
+  }
+
+  const repos = data.repos || [];
+  document.getElementById('repos-section').hidden = repos.length < 2;
+  document.getElementById('repos-list').innerHTML = repos.map((r) => `
+    <div class="list-item repo-row">
+      <span class="name">${esc(r.repo)}</span>
+      ${r.error ? `<span class="err">取得できませんでした: ${esc(r.error)}</span>` : `
+      <span class="nums">
+        <span>Issue <b>${r.open_issues}</b></span>
+        <span>PR <b>${r.open_prs}</b></span>
+        <span>今日のマージ <b>${r.merged_today}</b></span>
+        <span>実行 <b>${r.success_runs}</b>/${r.runs} 成功</span>
+      </span>`}
+    </div>`).join('');
+
   const s = data.summary;
   
   document.getElementById('summary-grid').innerHTML = `
     <div class="card">
       <div class="label">エージェント総実行数</div>
       <div class="value accent">${s.total_runs}</div>
-      <div class="sub">成功 ${s.success_runs} / 失敗 ${s.failed_runs}</div>
+      <div class="sub">成功 ${s.success_runs} / 失敗 ${s.failed_runs}${s.blocked_runs ? ` / ログイン切れ・上限 ${s.blocked_runs}` : ''}</div>
       <div class="progress"><div class="progress-bar" style="width: ${s.success_rate}%"></div></div>
     </div>
     <div class="card">
       <div class="label">成功率</div>
       <div class="value ${s.success_rate >= 80 ? 'success' : s.success_rate >= 50 ? 'warn' : 'danger'}">${s.success_rate}<span style="font-size:14px;color:var(--text-dim)">%</span></div>
-      <div class="sub">エージェント完了率</div>
+      <div class="sub">エージェント完了率${s.blocked_runs ? '（ログイン切れ・上限で始められなかった分は除く）' : ''}</div>
     </div>
     <div class="card">
       <div class="label">Open Issues</div>
@@ -329,8 +375,8 @@ function render(data) {
       return `
         <div class="list-item">
           <div>
-            <span class="badge ${r.status}">${r.status === 'success' ? '✓ 成功' : '✗ 失敗'}</span>
-            <span style="margin-left:8px">Issue #${r.issue}</span>
+            <span class="badge ${r.status === 'success' ? 'success' : 'failed'}">${r.status === 'success' ? '✓ 成功' : r.status === 'blocked' ? '− ログイン切れ・上限' : '✗ 失敗'}</span>
+            <span style="margin-left:8px"><span class="repo-tag">${esc(short(r.repo))}</span> #${r.issue}</span>
           </div>
           <span class="mono">${time}</span>
         </div>
@@ -344,7 +390,7 @@ function render(data) {
   } else {
     document.getElementById('top-issues-list').innerHTML = data.top_issues.map(t => `
       <div class="list-item">
-        <span>Issue #${t.issue}</span>
+        <span><span class="repo-tag">${esc(short(t.repo))}</span> #${t.issue}</span>
         <span class="badge ${t.attempts >= 3 ? 'failed' : 'success'}">${t.attempts}回</span>
       </div>
     `).join('');
@@ -368,7 +414,8 @@ function toggleAuto() {
 
 function startTimer() {
   if (timer) clearInterval(timer);
-  timer = setInterval(refresh, 10000);
+  // 登録済みのリポジトリごとに GitHub へ問い合わせるので、間隔は長めに
+  timer = setInterval(refresh, 30000);
 }
 
 // 初回ロード

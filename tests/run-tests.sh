@@ -1444,6 +1444,56 @@ EOF
   rm -rf "$t"
 fi
 
+group "harness-collect-metrics — 登録済みのリポジトリをまとめて数える"
+# トップ画面のメトリクスが 1 つのリポジトリしか見ていなかった (2026-12-31)。
+# 引数なし・git の外なら全リポジトリ。実行ログのリポジトリは .repo か nightly のログから割り出す。
+if should_run "collect-metrics"; then
+  t=$(mktemp -d)
+  mkdir -p "$t/bin" "$t/h/logs" "$t/h/nightly/logs" "$t/wt"
+  printf 'o/a\no/b\no/c\n' > "$t/h/repos.txt"
+  cat > "$t/bin/gh" << 'EOF'
+#!/bin/bash
+case "$*" in
+  *"-R o/c"*) echo 'HTTP 502' >&2; exit 1 ;;
+  *"issue list -R o/a"*) echo '[{"number":1},{"number":2}]' ;;
+  *"issue list -R o/b"*) echo '[{"number":3}]' ;;
+  *"pr list -R o/a --state open"*) echo '[{"number":9}]' ;;
+  *"pr list -R o/b --state merged"*) echo "[{\"mergedAt\":\"$(date -u '+%Y-%m-%dT%H:%M:%SZ')\"},{\"mergedAt\":\"2020-01-01T00:00:00Z\"}]" ;;
+  *) echo '[]' ;;
+esac
+EOF
+  chmod +x "$t/bin/gh"
+  L="$t/h/logs"
+  printf 'やりました\n変更点\nテスト\n通過\nAGENT_DONE: 5\n' > "$L/issue-5-20261230_120005.log"
+  echo "o/a" > "$L/issue-5-20261230_120005.repo"
+  printf 'Failed to authenticate\nAGENT_DONE: 7\n' > "$L/issue-7-20261230_140005.log"
+  printf 'a\nb\nc\nd\nAGENT_DONE: 8\n' > "$L/issue-8-20261230_140005.log"
+  cat > "$t/h/nightly/logs/run-20261230_140000.log" << 'EOF'
+[2026-12-30 14:00:01] ── o/b ──
+[14:00:06] ▶️  Issue #7 開始: x
+[14:00:07] ▶️  Issue #8 開始: y
+EOF
+  out=$(cd "$t" && PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" WORKTREES_BASE="$t/wt" \
+        "$ROOT/bin/harness-collect-metrics.sh" 2>"$t/err")
+  assert_eq "all 3" "$(printf '%s' "$out" | jq -r '"\(.mode) \(.repos | length)"')" \
+    "git の外で引数なしなら、登録済みのリポジトリすべて"
+  assert_eq "3 1 1" "$(printf '%s' "$out" | jq -r '"\(.summary.open_issues) \(.summary.open_prs) \(.summary.merged_today)"')" \
+    "Issue・PR・今日のマージはリポジトリをまたいで足す (取れなかった分は 0)"
+  assert_nonempty "$(printf '%s' "$out" | jq -r '.repos[] | select(.repo == "o/c") | .error // empty')" \
+    "取れなかったリポジトリはエラーとして出す"
+  assert_eq "o/a:5 o/b:7 o/b:8" "$(printf '%s' "$out" | jq -r '[.recent_runs[] | "\(.repo):\(.issue)"] | sort | join(" ")')" \
+    "実行ログのリポジトリを .repo か nightly のログから割り出す"
+  assert_eq "blocked" "$(printf '%s' "$out" | jq -r '.recent_runs[] | select(.issue == 7) | .status')" \
+    "ログイン切れで始める前に止まったものは、成功でも失敗でもなく別に数える"
+  assert_eq "3 2 0 1 100.0" "$(printf '%s' "$out" | jq -r '.summary | "\(.total_runs) \(.success_runs) \(.failed_runs) \(.blocked_runs) \(.success_rate)"')" \
+    "成功率はログイン切れ・上限で始められなかった分を除いて出す"
+  out=$(cd "$t" && PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" WORKTREES_BASE="$t/wt" \
+        "$ROOT/bin/harness-collect-metrics.sh" o/b 2>/dev/null)
+  assert_eq "single o/b 2 1" "$(printf '%s' "$out" | jq -r '"\(.mode) \(.repo) \(.summary.total_runs) \(.summary.merged_today)"')" \
+    "リポジトリを指定すると、そのリポジトリの実行と今日のマージだけ"
+  rm -rf "$t"
+fi
+
 # ---- 構文チェック --------------------------------------------------------
 group "全スクリプトの構文チェック"
 while IFS= read -r f; do

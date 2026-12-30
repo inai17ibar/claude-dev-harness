@@ -753,6 +753,8 @@ run_one() {
 
   log_file="${LOG_DIR}/issue-${issue}-${TIMESTAMP}.log"
   prompt_file="${LOG_DIR}/prompt-issue-${issue}-${TIMESTAMP}.txt"
+  # 実行ログにはリポジトリ名が出ないので、メトリクスが数えられるよう横に置く
+  printf '%s\n' "$REPO_SLUG" > "${log_file%.log}.repo"
   build_prompt "$issue_json" > "$prompt_file"
 
   harness_run_with_timeout "${AGENT_TIMEOUT}" \
@@ -837,6 +839,7 @@ run_tmux() {
     worktree=$(create_worktree "$issue") || continue
     log_file="${LOG_DIR}/issue-${issue}-${TIMESTAMP}.log"
     prompt_file="${LOG_DIR}/prompt-issue-${issue}-${TIMESTAMP}.txt"
+    printf '%s\n' "$REPO_SLUG" > "${log_file%.log}.repo"
     build_prompt "$issue_json" > "$prompt_file"
 
     if $first; then
