@@ -242,7 +242,7 @@
     </section>
 
     <section id="repos-section">
-      <h2>リポジトリ別</h2>
+      <h2>リポジトリ別 <a class="nav-link" href="/progress#add">＋ リポジトリを追加</a></h2>
       <div class="list" id="repos-list"></div>
     </section>
 
@@ -305,7 +305,7 @@ function render(data) {
   }
 
   const repos = data.repos || [];
-  document.getElementById('repos-section').hidden = repos.length < 2;
+  document.getElementById('repos-section').hidden = !repos.length;
   document.getElementById('repos-list').innerHTML = repos.map((r) => `
     <div class="list-item repo-row">
       <span class="name">${esc(r.repo)}</span>

@@ -294,6 +294,37 @@ def write_summary(day, data):
     return result
 
 
+_candidates = {"at": 0, "repos": []}
+_candidates_lock = threading.Lock()
+
+
+def repo_candidates():
+    """まだ登録していない、自分のアカウントの GitHub リポジトリ (最近 push した順)。
+    追加の画面で、名前を打たずに選べるように出す。gh の一覧は 5 分覚えておく。"""
+    with _candidates_lock:
+        if time.time() - _candidates["at"] > 300:
+            try:
+                r = subprocess.run(["gh", "repo", "list", "--limit", "200", "--no-archived",
+                                    "--json", "nameWithOwner,pushedAt,isFork,isPrivate,description,viewerPermission"],
+                                   capture_output=True, text=True, timeout=60)
+                if r.returncode != 0:
+                    return 502, {"error": (r.stderr or r.stdout or "gh が失敗しました").strip()[-300:]}
+                _candidates["repos"] = json.loads(r.stdout or "[]")
+                _candidates["at"] = time.time()
+            except (subprocess.TimeoutExpired, ValueError) as e:
+                return 502, {"error": "GitHub の一覧を取れませんでした: %s" % e}
+        repos = list(_candidates["repos"])
+    have = {x.lower() for x in allowed_repos()}
+    out = [{"repo": x["nameWithOwner"], "pushed": x.get("pushedAt"), "fork": bool(x.get("isFork")),
+            "private": bool(x.get("isPrivate")), "description": (x.get("description") or "")[:140]}
+           for x in repos
+           if x.get("nameWithOwner", "").lower() not in have
+           # harness は PR を push するので、書き込めないものは出さない
+           and x.get("viewerPermission") in ("ADMIN", "MAINTAIN", "WRITE")]
+    out.sort(key=lambda x: x["pushed"] or "", reverse=True)
+    return 200, {"repos": out}
+
+
 def valid_repo(repo):
     return isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo) \
         and repo in allowed_repos()
@@ -380,6 +411,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return
             data["summary"] = load_summary(day)
             self._json(200, data)
+            return
+
+        if parsed.path == "/api/repo-candidates":
+            self._json(*repo_candidates())
             return
 
         if parsed.path == "/api/previews":
@@ -592,6 +627,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if r.returncode == 0:
             name = (r.stdout or "").strip().splitlines()[-1:] or [repo]
             allowed_repos(refresh=True)
+            if create:  # 新しく作ったものは一覧に無いので、次に開いたとき取り直す
+                with _candidates_lock:
+                    _candidates["at"] = 0
             self._json(200, {"ok": True, "repo": name[0], "log": log[-1500:]})
         else:
             self._json(400, {"ok": False, "error": log[-400:] or "登録できませんでした"})

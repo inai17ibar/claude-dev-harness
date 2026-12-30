@@ -118,6 +118,17 @@
   .addrepo pre { background: var(--surface-2); border: 1px solid var(--border-soft); border-radius: 5px;
                  padding: 9px 11px; margin: 0; white-space: pre-wrap; font-family: var(--mono);
                  font-size: 12px; }
+  .cands { display: flex; flex-direction: column; border: 1px solid var(--border-soft);
+           border-radius: 8px; overflow: hidden; }
+  .cand { display: flex; gap: 10px; align-items: center; padding: 8px 11px;
+          border-bottom: 1px solid var(--border-soft); }
+  .cand:last-child { border-bottom: none; }
+  .cand .nm { font-family: var(--mono); font-size: 13.5px; }
+  .cand .ds { color: var(--ink-faint); font-size: 12px; flex: 1; min-width: 0;
+              overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cand .ago { color: var(--ink-faint); font-size: 12px; white-space: nowrap; }
+  .cand.done { opacity: .5; }
+  @media (max-width: 600px) { .cand { flex-wrap: wrap; } .cand .ds { flex-basis: 100%; order: 3; } }
   button.primary { background: var(--act-bg); border-color: var(--act); color: var(--act); font-weight: 600; }
   button:disabled { opacity: .45; cursor: default; }
   .empty { color: var(--ink-faint); font-size: 13px; padding: 6px 0 4px; }
@@ -151,7 +162,7 @@
 
   <header>
     <h1>Harness Progress</h1>
-    <span class="nav"><a href="/summary">日報 →</a><a href="/chat">相談 →</a><a href="/review">レビュー →</a><a href="/">メトリクス →</a></span>
+    <span class="nav"><a href="/summary">日報 →</a><a href="/chat">相談 →</a><a href="/review">レビュー →</a><a href="/">メトリクス →</a><a href="#add">＋ リポジトリ</a></span>
     <span class="meta" id="meta"></span>
   </header>
   <button id="reload">再読み込み</button>
@@ -164,7 +175,10 @@
 
   <details id="add" class="addrepo">
     <summary>＋ リポジトリを追加</summary>
+    <p class="hint" style="margin-top:8px">まだ登録していない、あなたの GitHub のリポジトリ（最近更新した順）。「追加」を押すと登録します。</p>
+    <div id="cands" class="cands"><div class="empty">読み込み中…</div></div>
     <form id="add-form">
+      <p class="hint">一覧に無いもの（ほかのアカウントや、これから作るもの）は名前で登録できます。</p>
       <input id="add-name" type="text" placeholder="owner/repo" autocapitalize="off"
              autocorrect="off" spellcheck="false" aria-label="リポジトリ (owner/repo)" required>
       <label class="check"><input id="add-create" type="checkbox">
@@ -507,14 +521,11 @@ async function load() {
   }
 }
 
-$("add-form").onsubmit = async (e) => {
-  e.preventDefault();
-  const repo = $("add-name").value.trim().replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "");
-  const create = $("add-create").checked;
-  if (create && !confirm(`GitHub に private リポジトリ ${repo} を新しく作って登録しますか？`)) return;
+// 登録。名前の欄と候補の「追加」ボタンの両方から呼ぶ
+async function addRepo(repo, create, buttons) {
   const note = $("add-note"), log = $("add-log");
-  $("add-go").disabled = true;
-  note.className = "hint"; note.textContent = "登録中…（clone に少しかかります）";
+  buttons.forEach((b) => b.disabled = true);
+  note.className = "hint"; note.textContent = `${repo} を登録中…（clone に少しかかります）`;
   log.hidden = true;
   try {
     const res = await fetch("/api/action", {
@@ -529,14 +540,69 @@ $("add-form").onsubmit = async (e) => {
     a.href = "/chat#" + data.repo;
     note.append(a);
     log.textContent = data.log; log.hidden = !data.log;
-    $("add-name").value = ""; $("add-create").checked = false;
     load();
+    return true;
   } catch (err) {
     note.className = "hint ng"; note.textContent = "エラー: " + err.message;
+    return false;
   } finally {
-    $("add-go").disabled = false;
+    buttons.forEach((b) => b.disabled = false);
+  }
+}
+
+$("add-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const repo = $("add-name").value.trim().replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "");
+  const create = $("add-create").checked;
+  if (create && !confirm(`GitHub に private リポジトリ ${repo} を新しく作って登録しますか？`)) return;
+  if (await addRepo(repo, create, [$("add-go")])) {
+    $("add-name").value = ""; $("add-create").checked = false;
+    loadCandidates();
   }
 };
+
+function ago(iso) {
+  const d = (Date.now() - new Date(iso)) / 86400000;
+  if (!(d >= 0)) return "";
+  return d < 1 ? "今日" : d < 31 ? `${Math.floor(d)}日前` : d < 365 ? `${Math.floor(d / 30)}か月前` : `${Math.floor(d / 365)}年前`;
+}
+
+let candsLoaded = false;
+async function loadCandidates() {
+  candsLoaded = true;
+  const box = $("cands");
+  try {
+    const res = await fetch("/api/repo-candidates");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || res.status);
+    if (!data.repos.length) {
+      box.replaceChildren(el("div", "empty", "GitHub のリポジトリはすべて登録済みです"));
+      return;
+    }
+    box.replaceChildren(...data.repos.map((c) => {
+      const row = el("div", "cand");
+      const b = el("button", "primary", "追加");
+      b.onclick = async () => {
+        if (await addRepo(c.repo, false, [b])) { row.classList.add("done"); b.textContent = "登録済み"; b.disabled = true; }
+      };
+      const nm = el("span", "nm", c.repo.split("/").pop());
+      nm.title = c.repo;
+      row.append(b, nm, el("span", "ds", [c.fork ? "fork" : "", c.private ? "" : "public", c.description]
+                                          .filter(Boolean).join(" · ")),
+                 el("span", "ago", ago(c.pushed)));
+      return row;
+    }));
+  } catch (err) {
+    box.replaceChildren(el("div", "empty", "一覧を取れませんでした: " + err.message));
+  }
+}
+$("add").ontoggle = () => { if ($("add").open && !candsLoaded) loadCandidates(); };
+// ヘッダーの「＋ リポジトリ」(#add) から来たら開いて見せる
+function openAddFromHash() {
+  if (location.hash === "#add") { $("add").open = true; $("add").scrollIntoView({ behavior: "smooth" }); }
+}
+window.addEventListener("hashchange", openAddFromHash);
+openAddFromHash();
 
 $("reload").onclick = () => { loadPreviews(); load(); };
 // プレビューできるリポジトリが分かってからカードを描く (ボタンを出すため)

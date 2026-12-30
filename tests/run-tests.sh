@@ -1032,6 +1032,11 @@ case "\$*" in
     [ -f "$t/created" ] || exit 1
     echo '{"nameWithOwner":"o/new","viewerPermission":"ADMIN","url":"u"}' ;;
   "repo create"*) printf '%s\n' "\$@" > "$t/create.args"; touch "$t/created" ;;
+  "repo list"*)
+    echo '[{"nameWithOwner":"o/old","pushedAt":"2025-01-01T00:00:00Z","viewerPermission":"ADMIN"},
+           {"nameWithOwner":"o/R","pushedAt":"2026-12-30T00:00:00Z","viewerPermission":"ADMIN"},
+           {"nameWithOwner":"o/fresh","pushedAt":"2026-12-29T00:00:00Z","viewerPermission":"ADMIN","isFork":true,"description":"d"},
+           {"nameWithOwner":"o/ro","pushedAt":"2026-12-30T00:00:00Z","viewerPermission":"READ"}]' ;;
   "label create"*) echo "\$3" >> "$t/labels" ;;
   "repo clone"*) mkdir -p "\$4/.git" ;;
   *) exit 1 ;;
@@ -1085,6 +1090,10 @@ EOF
   assert_eq "200" "$(add o/r "$tok")" "画面から登録できる"
   assert_eq "1" "$(curl -s "http://127.0.0.1:$port/chat" | grep -c '"o/r"')" \
     "登録したリポジトリは再起動なしで相談・操作の対象になる"
+  assert_eq "o/fresh o/old" "$(curl -s "http://127.0.0.1:$port/api/repo-candidates" | jq -r '[.repos[].repo] | join(" ")')" \
+    "追加の候補: 登録済み (大文字小文字は問わない)・書き込めないものを除き、最近 push した順"
+  assert_eq "true d" "$(curl -s "http://127.0.0.1:$port/api/repo-candidates" | jq -r '.repos[0] | "\(.fork) \(.description)"')" \
+    "候補に fork かどうかと説明を付ける"
   kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
   unset -f hr add
   rm -rf "$t"
