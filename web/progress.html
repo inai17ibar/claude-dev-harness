@@ -122,6 +122,18 @@
   button:disabled { opacity: .45; cursor: default; }
   .empty { color: var(--ink-faint); font-size: 13px; padding: 6px 0 4px; }
 
+  .pv { background: var(--surface); border: 1px solid var(--act); border-radius: 10px;
+        padding: 10px 16px; margin-top: 12px; }
+  .pv h2 { font-size: 13px; margin: 0 0 4px; color: var(--ink-muted); font-weight: 600; }
+  .pv .item { align-items: center; }
+  .pv .url { font-family: var(--mono); font-size: 13px; color: var(--act); word-break: break-all; }
+  .pv pre { background: var(--surface-2); border: 1px solid var(--border-soft); border-radius: 5px;
+            padding: 8px 10px; margin: 4px 0 0; white-space: pre-wrap; font-family: var(--mono);
+            font-size: 11.5px; max-height: 260px; overflow: auto; }
+  .pv .why { color: var(--stop); }
+  button.mini { font-size: 11.5px; padding: 1px 8px; border-radius: 10px; }
+  .repo h2 button.mini { font-family: var(--sans); font-weight: 400; margin-left: 10px; vertical-align: 2px; }
+
   @media (max-width: 600px) {
     .wrap { padding-inline: 12px; padding-block: 18px 48px; }
     .meta { margin-left: 0; flex-basis: 100%; }
@@ -145,6 +157,7 @@
   <button id="reload">再読み込み</button>
 
   <div id="banner"></div>
+  <div id="previews"></div>
   <div id="status" class="status">読み込み中…</div>
   <div id="tabs" class="tabs" hidden></div>
   <div id="board"></div>
@@ -237,6 +250,7 @@ function itemRow(repo, it) {
     const p = el("span", "num");
     p.append(link(it.pr.url, "PR #" + it.pr.number));
     row.append(p);
+    if (previewable.has(repo)) row.append(previewButton(repo, it.pr.number));
   }
   if (it.stage === "failed") {
     row.append(el("span", "why", failureText(it.failure) + (it.failure && it.failure.at
@@ -257,6 +271,7 @@ function repoCard(r) {
   const ask = el("a", "ask", "相談する →");
   ask.href = "/chat#" + r.repo;
   h.append(ask);
+  if (previewable.has(r.repo)) h.append(previewButton(r.repo, null));
   card.append(h);
   if (r.error) {
     card.append(el("div", "err", "取得できませんでした: " + r.error));
@@ -352,6 +367,99 @@ function renderBanner(n) {
 }
 
 let current = location.hash.replace(/^#/, "") || "";
+// ---- プレビュー -----------------------------------------------------------
+// Mac mini で PR / 既定ブランチをビルドし、Tailscale の URL で開けるようにする。
+// レシピ (.harness/preview.json) があるリポジトリにだけボタンを出す。
+let previewable = new Set();
+let pvTimer = null;
+const PV_STATE = { queued: ["t-dim", "準備中"], building: ["t-act", "ビルド中"],
+                   running: ["t-ok", "公開中"], failed: ["t-stop", "失敗"], stopped: ["t-dim", "停止"] };
+
+function previewButton(repo, pr) {
+  const b = el("button", "mini", pr ? "▶ プレビュー" : "▶ 既定ブランチをプレビュー");
+  b.title = "Mac mini でビルドして、Tailscale の URL で開けるようにします";
+  b.onclick = async () => {
+    b.disabled = true; b.textContent = "依頼中…";
+    try { await previewOp({ op: "start", repo, pr }); }
+    catch (e) { alert("プレビューを始められませんでした: " + e.message); }
+    finally { b.disabled = false; b.textContent = pr ? "▶ プレビュー" : "▶ 既定ブランチをプレビュー"; }
+  };
+  return b;
+}
+async function previewOp(body) {
+  const res = await fetch("/api/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Harness-Token": TOKEN },
+    body: JSON.stringify(body),
+  });
+  const j = await res.json();
+  if (!res.ok || !j.ok) throw new Error(j.error || res.status);
+  await loadPreviews();
+  return j;
+}
+function renderPreviews(data) {
+  const box = $("previews");
+  box.replaceChildren();
+  // 止めたものは出さない。失敗は理由が読めるよう残す
+  const slots = (data.slots || []).filter((s) => s.state !== "stopped");
+  if (!slots.length) return;
+  const card = el("section", "pv");
+  card.append(el("h2", "", "プレビュー（Mac mini でビルド）"));
+  for (const s of slots) {
+    const [cls, label] = PV_STATE[s.state] || ["t-dim", s.state];
+    const row = el("div", "item");
+    const num = el("span", "num");
+    const t = s.target || {};
+    num.append(t.pr ? link(`https://github.com/${s.repo}/pull/${t.pr}`, s.repo.split("/")[1] + " PR #" + t.pr)
+                    : document.createTextNode(s.repo.split("/")[1] + " " + (t.label || "")));
+    row.append(num, el("span", "tag " + cls, label));
+    if (s.state === "running" && s.url) {
+      const a = link(s.url, s.url);
+      a.className = "url";
+      row.append(a);
+    } else {
+      row.append(el("span", "title", t.title || ""));
+    }
+    if (s.state === "running" && (s.files || []).length)
+      row.append(el("span", "tag t-dim", s.files.join(", ")));
+    if (["queued", "building", "running"].includes(s.state)) {
+      const stop = el("button", "mini", "停止");
+      stop.onclick = async () => {
+        stop.disabled = true;
+        try { await previewOp({ op: "stop", port: s.port }); }
+        catch (e) { alert("止められませんでした: " + e.message); stop.disabled = false; }
+      };
+      row.append(stop);
+    }
+    if (s.error) row.append(el("span", "why", s.error));
+    if (s.log) {
+      const d = el("details");
+      d.append(el("summary", "", "ログ"), el("pre", "", s.log));
+      d.open = s.state === "failed";
+      row.append(d);
+    }
+    card.append(row);
+  }
+  box.append(card);
+}
+async function loadPreviews() {
+  try {
+    const res = await fetch("/api/previews");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    const before = [...previewable].sort().join();
+    previewable = new Set(data.enabled || []);
+    renderPreviews(data);
+    clearTimeout(pvTimer);
+    // ビルド中は様子を追う
+    if ((data.slots || []).some((s) => ["queued", "building"].includes(s.state)))
+      pvTimer = setTimeout(loadPreviews, 4000);
+    return before !== [...previewable].sort().join();
+  } catch (e) {
+    return false;
+  }
+}
+
 function applyFilter() {
   document.querySelectorAll("#board .repo").forEach((c) => {
     c.hidden = current !== "" && c.dataset.repo !== current;
@@ -430,8 +538,9 @@ $("add-form").onsubmit = async (e) => {
   }
 };
 
-$("reload").onclick = load;
-load();
+$("reload").onclick = () => { loadPreviews(); load(); };
+// プレビューできるリポジトリが分かってからカードを描く (ボタンを出すため)
+loadPreviews().finally(load);
 </script>
 </body>
 </html>

@@ -197,3 +197,33 @@ harness_claude_failure_reason() {
     return 1
   fi
 }
+
+# ---- Tailscale -------------------------------------------------------------
+# tailscale の CLI。PATH に無ければ Mac アプリ同梱のもの。どちらも無ければ空。
+harness_tailscale_cli() {
+  if command -v tailscale >/dev/null 2>&1; then
+    command -v tailscale
+  elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
+    echo /Applications/Tailscale.app/Contents/MacOS/Tailscale
+  fi
+}
+
+# tailscale serve 経由で開くときのホスト名と、開いてよい持ち主。
+# HARNESS_TS_HOSTS / HARNESS_TS_LOGINS に入れる。env.sh の
+# HARNESS_DASHBOARD_HOSTS / HARNESS_DASHBOARD_LOGINS があればそちらを使う。
+# 開けるのはこのマシンの持ち主の端末だけ (tailnet を共有している他人やタグ付き端末は不可)。
+harness_tailscale_identity() {
+  HARNESS_TS_HOSTS="${HARNESS_DASHBOARD_HOSTS:-}"
+  HARNESS_TS_LOGINS="${HARNESS_DASHBOARD_LOGINS:-}"
+  if [ -z "$HARNESS_TS_HOSTS" ] || [ -z "$HARNESS_TS_LOGINS" ]; then
+    local ts ts_json
+    ts=$(harness_tailscale_cli)
+    if [ -n "$ts" ] && ts_json=$("$ts" status --json 2>/dev/null); then
+      [ -n "$HARNESS_TS_HOSTS" ] || HARNESS_TS_HOSTS=$(printf '%s' "$ts_json" \
+        | jq -r '.Self.DNSName // empty | sub("\\.$"; "")' 2>/dev/null)
+      [ -n "$HARNESS_TS_LOGINS" ] || HARNESS_TS_LOGINS=$(printf '%s' "$ts_json" \
+        | jq -r '.User[(.Self.UserID|tostring)].LoginName // empty' 2>/dev/null)
+    fi
+  fi
+  return 0
+}

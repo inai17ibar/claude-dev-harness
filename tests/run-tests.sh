@@ -1304,6 +1304,138 @@ EOF
   rm -rf "$t"
 fi
 
+group "harness-preview — PR をビルドして Tailscale の URL で見せる"
+# 本物の git で origin と clone を作り、tailscale は呼ばれた引数を記録する偽物にする。
+# 持ち主の Tailscale ログインだけが中継を通れること、止めたら全部片付くことを確かめる。
+if should_run "preview"; then
+  t=$(mktemp -d)
+  mkdir -p "$t/h/nightly" "$t/repos" "$t/bin"
+  echo "REPOS_DIR=$t/repos" > "$t/h/nightly/config.sh"
+  echo "o/r" > "$t/h/repos.txt"
+  git init -q -b main "$t/src"
+  (
+    cd "$t/src" || exit 1
+    mkdir -p .harness
+    echo '<h1>main の画面</h1>' > index.html
+    printf '%s\n' '{"kind":"web","build":["echo built > built.txt"],"start":"exec python3 -m http.server $PORT --bind 127.0.0.1"}' > .harness/preview.json
+    git add -A && git -c user.email=a@b -c user.name=t commit -qm init
+    git checkout -q -b feature
+    echo '<h1>PR の画面</h1>' > index.html
+    git -c user.email=a@b -c user.name=t commit -qam pr
+    git checkout -q main
+  )
+  git clone -q --bare "$t/src" "$t/origin.git"
+  git -C "$t/origin.git" update-ref refs/pull/7/head "$(git -C "$t/src" rev-parse feature)"
+  git clone -q "$t/origin.git" "$t/repos/r"
+  printf '#!/bin/bash\necho "$*" >> "%s/ts.log"\n' "$t" > "$t/bin/tailscale"
+  cat > "$t/bin/gh" << EOF
+#!/bin/bash
+case "\$*" in
+  "pr view 7 "*) echo '{"number":7,"title":"PR の題","headRefName":"feature","isCrossRepository":false,"state":"OPEN"}' ;;
+  "pr view 8 "*) echo '{"number":8,"title":"フォーク","headRefName":"x","isCrossRepository":true,"state":"OPEN"}' ;;
+  *) echo '[]' ;;
+esac
+EOF
+  chmod +x "$t/bin/tailscale" "$t/bin/gh"
+  base=$(python3 -c 'import random; print(random.randrange(40000, 45000))')
+  pv() {
+    PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" HARNESS_TS_CLI="$t/bin/tailscale" \
+      HARNESS_DASHBOARD_HOSTS=mini.example.ts.net HARNESS_DASHBOARD_LOGINS=me@example.com \
+      HARNESS_PREVIEW_PORTS="$base" "$ROOT/bin/harness-preview.sh" "$@"
+  }
+  wait_state() {  # wait_state <state...>  落ち着くまで待って状態を返す
+    local s=""
+    for _ in $(seq 1 60); do
+      s=$(pv list o/r | jq -r '.slots[0].state // empty')
+      case " $* " in *" $s "*) break ;; esac
+      sleep 0.5
+    done
+    printf '%s' "$s"
+  }
+  proxy="http://127.0.0.1:$((base + 10000))/"
+
+  assert_eq '["o/r"]' "$(pv list o/r | jq -c '.enabled')" "レシピのあるリポジトリはプレビューできる"
+  pv start o/r >/dev/null
+  assert_eq "running" "$(wait_state running failed)" "既定ブランチをビルドして起動する"
+  assert_eq "https://mini.example.ts.net:$base/" "$(pv list o/r | jq -r '.slots[0].url')" "Tailscale の URL を出す"
+  assert_eq "1" "$(curl -s "$proxy" | grep -c 'main の画面')" "中継の先でアプリが見える"
+  assert_eq "403" "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: mini.example.ts.net:$base" "$proxy")" \
+    "Tailscale 経由でもログインが分からなければ通さない"
+  assert_eq "403" "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: mini.example.ts.net:$base" -H 'Tailscale-User-Login: other@example.com' "$proxy")" \
+    "持ち主以外のログインは通さない"
+  assert_eq "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: mini.example.ts.net:$base" -H 'Tailscale-User-Login: me@example.com' "$proxy")" \
+    "持ち主のログインなら通す"
+  assert_eq "403" "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "$proxy")" "知らないホスト名は通さない"
+  assert_eq "serve --bg --https=$base http://127.0.0.1:$((base + 10000))" "$(cat "$t/ts.log")" \
+    "tailscale serve は自分の枠の番号だけを開く"
+
+  pv start o/r --pr 7 >/dev/null
+  assert_eq "running" "$(wait_state running failed)" "PR を指定するとその PR を作り直す (枠が 1 つなら前のを止める)"
+  assert_eq "1" "$(curl -s "$proxy" | grep -c 'PR の画面')" "PR の head (pull/N/head) をビルドする"
+  assert_eq "PR #7" "$(pv list o/r | jq -r '.slots[0].target.label')" "どの PR かが分かる"
+
+  pv stop "$base" >/dev/null
+  assert_eq "stopped" "$(pv list o/r | jq -r '.slots[0].state')" "止められる"
+  assert_eq "000" "$(curl -s -o /dev/null -w '%{http_code}' "$proxy")" "止めたら中継もアプリも閉じる"
+  assert_eq "1" "$(git -C "$t/repos/r" worktree list | wc -l | tr -d ' ')" "止めたら worktree を消す"
+  assert_eq "2" "$(grep -c "^serve --https=$base off$" "$t/ts.log")" "止めるたびに tailscale serve を閉じる"
+
+  assert_eq "フォークからの PR はプレビューしません" "$(pv start o/r --pr 8 | jq -r '.error')" "フォークの PR は扱わない"
+  assert_eq "ブランチ名が不正です" "$(pv start o/r --ref '--upload-pack=x' | jq -r '.error')" "オプションに見えるブランチ名は断る"
+  assert_eq "false" "$(pv start x/../y | jq -r '.ok')" "リポジトリ名の形を確かめる"
+
+  # ファイルを配るレシピ (APK など)。上書き用のレシピがリポジトリのものより優先する
+  mkdir -p "$t/h/previews/recipes"
+  printf '%s\n' '{"kind":"file","build":["mkdir -p out && echo apk > out/app-debug.apk"],"files":["out/*.apk"]}' \
+    > "$t/h/previews/recipes/r.json"
+  pv start o/r >/dev/null
+  assert_eq "running" "$(wait_state running failed)" "ファイルを配るレシピも動く"
+  assert_eq '["app-debug.apk"]' "$(pv list o/r | jq -c '.slots[0].files')" "配るファイルが分かる"
+  assert_eq "1" "$(curl -s "$proxy" | grep -c 'href="/files/0/app-debug.apk"')" "一覧のページからダウンロードできる"
+  assert_eq "application/vnd.android.package-archive" \
+    "$(curl -s -o /dev/null -w '%{content_type}' "${proxy}files/0/app-debug.apk")" "APK は Android がインストールできる形で渡す"
+  pv stop "$base" >/dev/null
+
+  printf '%s\n' '{"kind":"web","build":["exit 3"],"start":"true"}' > "$t/h/previews/recipes/r.json"
+  pv start o/r >/dev/null
+  assert_eq "failed" "$(wait_state failed running)" "ビルドが失敗したら「失敗」"
+  assert_eq "1" "$(pv list o/r | jq -r '.slots[0].error' | grep -c '終了コード 3')" "失敗の理由を残す"
+  rm -f "$t/h/previews/recipes/r.json"
+  git -C "$t/src" rm -q .harness/preview.json && git -C "$t/src" -c user.email=a@b -c user.name=t commit -qm norecipe
+  git -C "$t/src" push -q "$t/origin.git" main
+  git -C "$t/repos/r" fetch -q origin
+  pv start o/r >/dev/null
+  assert_eq "failed" "$(wait_state failed running)" "レシピが無ければ「失敗」"
+  assert_eq "1" "$(pv list o/r | jq -r '.slots[0].error' | grep -c 'レシピがありません')" "レシピが無いと分かる"
+  assert_eq '[]' "$(pv list o/r | jq -c '.enabled')" "レシピが無いリポジトリにはボタンを出さない"
+
+  # ダッシュボードから
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" HARNESS_DASHBOARD_DIR="$t/h/dashboard" HARNESS_TS_CLI="$t/bin/tailscale" \
+    HARNESS_DASHBOARD_HOSTS="mini.example.ts.net" HARNESS_DASHBOARD_LOGINS="me@example.com" HARNESS_PREVIEW_PORTS="$base" \
+    "$ROOT/bin/harness-dashboard.sh" "$port" >"$t/out.log" 2>&1 &
+  srv=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    curl -s -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null && break
+    sleep 0.5
+  done
+  tok=$(curl -s "http://127.0.0.1:$port/progress" | sed -n 's/.*const TOKEN = "\([0-9a-f]*\)".*/\1/p')
+  post() {
+    curl -s -o /dev/null -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+      ${2:+-H "X-Harness-Token: $2"} -d "$1" "http://127.0.0.1:$port/api/preview"
+  }
+  assert_eq "200" "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/previews")" "プレビューの一覧を返す"
+  assert_eq "403" "$(post '{"op":"start","repo":"o/r"}')" "トークンが無ければビルドしない"
+  assert_eq "403" "$(post '{"op":"start","repo":"x/y"}' "$tok")" "登録外のリポジトリはビルドしない"
+  assert_eq "400" "$(post '{"op":"start","repo":"o/r","pr":"7; id"}' "$tok")" "PR 番号は整数だけ"
+  assert_eq "400" "$(post '{"op":"stop","port":"1"}' "$tok")" "枠は整数だけ"
+  kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
+
+  pv stop "$base" >/dev/null 2>&1
+  unset -f pv wait_state post
+  rm -rf "$t"
+fi
+
 # ---- 構文チェック --------------------------------------------------------
 group "全スクリプトの構文チェック"
 while IFS= read -r f; do

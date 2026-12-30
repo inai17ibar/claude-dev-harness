@@ -54,6 +54,7 @@ COLLECT_SCRIPT = os.environ["COLLECT_SCRIPT"]
 REVIEW_SCRIPT = os.environ["REVIEW_SCRIPT"]
 PROGRESS_SCRIPT = os.environ["PROGRESS_SCRIPT"]
 ACTIVITY_SCRIPT = os.environ["ACTIVITY_SCRIPT"]
+PREVIEW_SCRIPT = os.environ["PREVIEW_SCRIPT"]
 SUMMARY_DIR = Path(os.environ["SUMMARY_DIR"])
 TOKEN = os.environ["UI_TOKEN"]
 REPO_SCRIPT = os.environ["REPO_SCRIPT"]
@@ -378,6 +379,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._json(200, data)
             return
 
+        if parsed.path == "/api/previews":
+            try:
+                r = subprocess.run([PREVIEW_SCRIPT, "list"], capture_output=True,
+                                   text=True, timeout=30)
+                self._json(200 if r.returncode == 0 else 500,
+                           json.loads(r.stdout) if r.returncode == 0
+                           else {"error": (r.stderr or "no output")[-400:]})
+            except (subprocess.TimeoutExpired, ValueError) as e:
+                self._json(500, {"error": str(e)})
+            return
+
         if parsed.path in ("/api/review", "/api/progress"):
             script = REVIEW_SCRIPT if parsed.path == "/api/review" else PROGRESS_SCRIPT
             try:
@@ -423,7 +435,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self._denied():
             return
         post_path = urlparse(self.path).path
-        if post_path not in ("/api/action", "/api/chat", "/api/summary"):
+        if post_path not in ("/api/action", "/api/chat", "/api/summary", "/api/preview"):
             self.send_error(404)
             return
 
@@ -450,6 +462,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         if post_path == "/api/summary":
             self._summary(req.get("date"))
+            return
+        if post_path == "/api/preview":
+            self._preview(req.get("op"), repo, req.get("pr"), req.get("port"))
             return
         if action == "create_issue":
             self._create_issue(repo, req.get("title"), req.get("body"), req.get("label"))
@@ -509,6 +524,34 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._json(502, {"error": str(e)})
         finally:
             CHAT_SLOTS.release()
+
+    def _preview(self, op, repo, pr, port):
+        # 起動はビルドを裏で始めるだけなので、すぐ返る。様子は /api/previews で見る
+        if op == "start":
+            if not valid_repo(repo):
+                self._json(403, {"error": "対象外のリポジトリ: %s" % repo})
+                return
+            args = [PREVIEW_SCRIPT, "start", repo]
+            if pr is not None:
+                if not isinstance(pr, int) or isinstance(pr, bool) or pr <= 0:
+                    self._json(400, {"error": "PR 番号が不正です"})
+                    return
+                args += ["--pr", str(pr)]
+        elif op == "stop":
+            if not isinstance(port, int) or isinstance(port, bool):
+                self._json(400, {"error": "枠が不正です"})
+                return
+            args = [PREVIEW_SCRIPT, "stop", str(port)]
+        else:
+            self._json(400, {"error": "不明な操作: %s" % op})
+            return
+        try:
+            r = subprocess.run(args, capture_output=True, text=True, timeout=90)
+            out = json.loads(r.stdout or "{}")
+        except (subprocess.TimeoutExpired, ValueError):
+            self._json(500, {"error": "harness-preview が応答しませんでした"})
+            return
+        self._json(200 if out.get("ok") else 400, out)
 
     def _summary(self, day):
         day = valid_day(day)
@@ -629,6 +672,7 @@ COLLECT_SCRIPT="$(command -v harness-collect-metrics || echo "$HARNESS_ROOT/bin/
 REVIEW_SCRIPT="$HARNESS_ROOT/bin/harness-review-data.sh"
 PROGRESS_SCRIPT="$HARNESS_ROOT/bin/harness-progress-data.sh"
 ACTIVITY_SCRIPT="$HARNESS_ROOT/bin/harness-activity-data.sh"
+PREVIEW_SCRIPT="$HARNESS_ROOT/bin/harness-preview.sh"
 REPO_SCRIPT="$HARNESS_ROOT/bin/harness-repo.sh"
 
 # 画面から GitHub を操作できるので、同じ localhost の別ページから
@@ -645,26 +689,9 @@ fi
 # Tailscale 経由で開けるようにする。名前と持ち主は tailscale から取るので、
 # 普段は設定不要。tailscale が無い・止まっているときは localhost だけになる。
 # 上書きしたいときは env.sh に HARNESS_DASHBOARD_HOSTS / HARNESS_DASHBOARD_LOGINS。
-tailscale_cli() {
-  if command -v tailscale >/dev/null 2>&1; then
-    command -v tailscale
-  elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
-    echo /Applications/Tailscale.app/Contents/MacOS/Tailscale
-  fi
-}
-REMOTE_HOSTS="${HARNESS_DASHBOARD_HOSTS:-}"
-ALLOWED_LOGINS="${HARNESS_DASHBOARD_LOGINS:-}"
-if [ -z "$REMOTE_HOSTS" ] || [ -z "$ALLOWED_LOGINS" ]; then
-  ts=$(tailscale_cli)
-  if [ -n "$ts" ] && ts_json=$("$ts" status --json 2>/dev/null); then
-    [ -n "$REMOTE_HOSTS" ] || REMOTE_HOSTS=$(printf '%s' "$ts_json" \
-      | jq -r '.Self.DNSName // empty | sub("\\.$"; "")' 2>/dev/null)
-    # 開けるのはこのマシンの持ち主の端末だけ。tailnet を共有している他人や
-    # タグ付きの端末 (サーバー類) からは開けない
-    [ -n "$ALLOWED_LOGINS" ] || ALLOWED_LOGINS=$(printf '%s' "$ts_json" \
-      | jq -r '.User[(.Self.UserID|tostring)].LoginName // empty' 2>/dev/null)
-  fi
-fi
+harness_tailscale_identity
+REMOTE_HOSTS="$HARNESS_TS_HOSTS"
+ALLOWED_LOGINS="$HARNESS_TS_LOGINS"
 
 # 埋まっていると launchd が延々と再起動するだけなので、理由をはっきり出して止まる
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then
@@ -677,6 +704,7 @@ COLLECT_SCRIPT="$COLLECT_SCRIPT" \
 REVIEW_SCRIPT="$REVIEW_SCRIPT" \
 PROGRESS_SCRIPT="$PROGRESS_SCRIPT" \
 ACTIVITY_SCRIPT="$ACTIVITY_SCRIPT" \
+PREVIEW_SCRIPT="$PREVIEW_SCRIPT" \
 SUMMARY_DIR="${HARNESS_SUMMARY_DIR:-$HARNESS_DIR/summaries}" \
 REPO_SCRIPT="$REPO_SCRIPT" \
 CHAT_REPOS_DIR="$CHAT_REPOS_DIR" \

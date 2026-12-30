@@ -409,6 +409,54 @@ Safari（Tailscale アプリを入れた状態）で開けます。iPhone では
 リクエストの文字列をコマンド行に流さないので、番号やリポジトリ名に何を入れても
 別のコマンドにはなりません。
 
+### harness-preview — PR を Mac mini でビルドして URL で見る
+
+エージェントの PR（または既定ブランチ）を Mac mini でビルドし、
+`https://<マシン名>.<tailnet>.ts.net:9001/` のような URL で、MacBook や iPhone から開けるようにします。
+ダッシュボードの進捗画面（`/progress`）で、PR の行の「▶ プレビュー」か、リポジトリ名の横の
+「▶ 既定ブランチをプレビュー」を押すと始まります。ビルドの様子とログ、URL、「停止」は画面上部に出ます。
+
+```bash
+harness-preview start owner/repo --pr 12   # PR をビルドして公開 (--ref BRANCH、省略で既定ブランチ)
+harness-preview list                       # 枠ごとの状態と URL (JSON)
+harness-preview stop 9001                  # 止めて片付ける
+```
+
+ビルドと起動の手順は、リポジトリに置く **レシピ** `.harness/preview.json` に書きます。
+レシピのあるリポジトリにだけボタンが出ます（リポジトリに置きたくなければ
+`~/.claude-harness/previews/recipes/<名前>.json` に置くと、そちらが優先されます）。
+
+```jsonc
+// アプリを起動して見せる。start は 127.0.0.1:$PORT で待ち受けること
+{"kind": "web",
+ "setup": ["npm ci"], "build": ["npm run build"],
+ "start": "npx next start -H 127.0.0.1 -p $PORT",
+ "ready_path": "/",                 // 起動を待つときに叩くパス (既定 /)
+ "env_files": [".env.local"]}       // clone にある秘密のファイルを写す (git には入れない)
+
+// ビルドしたファイルを配る (Android の APK など)。URL を開くとダウンロードの一覧が出る
+{"kind": "file",
+ "build": ["./gradlew --no-daemon assembleDebug"],
+ "files": ["app/build/outputs/apk/debug/*.apk"]}
+```
+
+- **枠:** 同時に開けるのは 3 つまでです（`HARNESS_PREVIEW_PORTS`、既定 `9001 9002 9003`）。
+  - 埋まっているときに新しく始めると、いちばん古いものを止めます。
+  - 同じ PR をもう一度押すと、作り直します。
+- **期限:** 12 時間たつと自動で止めます（`HARNESS_PREVIEW_TTL_HOURS`）。
+- **ビルドの上限:** 20 分です（`HARNESS_PREVIEW_BUILD_TIMEOUT` 秒）。
+- **開ける人:** ダッシュボードと同じく、このマシンの持ち主の Tailscale ログインだけです。
+  - `tailscale serve` とアプリの間に、ログインを確かめる中継を挟んでいます。
+  - tailnet を共有している他人や、タグ付きの端末からは開けません。
+- **片付け:** 止めると `tailscale serve` の枠、アプリ、作業用の worktree を片付けます。
+  ログは `~/.claude-harness/previews/<枠>/build.log` に残ります。
+- **ビルドの中身:** ビルドするのは PR のコードそのものです。
+  - nightly のエージェントと同じく、自分のリポジトリだけを前提にしています。
+  - フォークからの PR は扱いません。
+  - ビルドの環境は nightly と同じ `env.sh`（`JAVA_HOME` など）です。
+- **使えない機能:** WebSocket（開発サーバーのホットリロードなど）は中継できません。
+  `next dev` ではなく、ビルドしてから `next start` する形で書いてください。
+
 ## idea → automation の受け渡し
 
 夜間ジョブは `automation` ラベルの付いた Issue しか触りません。**ラベルが付くまで
