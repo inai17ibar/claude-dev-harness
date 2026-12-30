@@ -568,13 +568,8 @@ PROMPT
     return 1
   fi
 
-  local headline findings
-  headline=$(head -1 "$out_file")
-  case "$headline" in
-    *指摘なし*) findings=0 ;;
-    *要確認*)   findings=$(printf '%s' "$headline" | grep -oE '[0-9]+' | head -1) ;;
-    *)          findings="?" ;;
-  esac
+  local findings
+  findings=$(review_findings "$out_file")
 
   local footer
   if [ "$findings" = "0" ]; then
@@ -607,6 +602,26 @@ CI が見るのは「動くか」で、こちらは「この直し方でよい�
 
   emit reviewed "issue=$issue" "pr=$pr_num" "findings=${findings:-0}"
   return 0
+}
+
+# レビュー出力から指摘件数を読む。読めなければ "?" (呼び出し側は止める側に倒す)。
+#
+# 1行目に「REVIEW: …」と書くよう頼んでいるが、前置きを書いてから見出しを
+# 出すことがある (2026-12-30 stune PR #95)。なので先頭20行から最初の
+# REVIEW: 行を探す。太字や引用・コード記号で囲まれていても読む。
+# REVIEW: の無い行の「指摘なし」は数えない。前置きの文中の言葉で
+# 0 件と読み違えると、指摘のある PR が自動マージに進んでしまう。
+review_findings() {  # review_findings <file>
+  local line
+  line=$(head -20 "$1" | grep -m1 -E '^[[:space:]>*#`_-]*REVIEW[[:space:]]*[:：]')
+  case "$line" in
+    *要確認*)
+      local n
+      n=$(printf '%s' "${line#*要確認}" | grep -oE '[0-9]+' | head -1)
+      echo "${n:-?}" ;;
+    *指摘なし*) echo 0 ;;
+    *)          echo "?" ;;
+  esac
 }
 
 # PR を人の確認に回す。review-findings を付け、予約済みの自動マージがあれば解除する。
