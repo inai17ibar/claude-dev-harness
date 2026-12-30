@@ -337,12 +337,12 @@ tail -f ~/.claude-harness/nightly/launchd-stdout.log
 
 ```bash
 harness-dashboard              # http://localhost:8765
-harness-collect-metrics | jq .summary
+harness-collect-metrics | jq .summary   # 引数なし (git の外) なら登録済みの全リポジトリ
 ```
 
 | URL | 中身 |
 |---|---|
-| `/` | 実行数・成功率・最近の実行ログ |
+| `/` | 実行数・成功率・最近の実行ログ。登録済みの全リポジトリをまとめて数え、リポジトリ別の内訳も出す（上の選択欄で 1 つに絞れる）。ログイン切れ・使用量の上限で始められなかった実行は成功率に入れない |
 | `/review` | **レビュー画面。** 要対応の PR / レビュー待ち / idea バックログを一覧し、画面から操作できる |
 | `/progress` | **リポジトリ別の進捗。** automation の Issue が今どこにいるか（実行中・詰まり・確認待ち・自動で進行中・順番待ち）と、直近7日のマージ、idea の数、nightly の状態（実行中 / ログイン切れ / 3回連続失敗で停止） |
 | `/summary` | **日報。** 今日・昨日（← → で過去 90 日まで）に起きたことを 1 画面に。nightly のエージェントが各 Issue で何をしたか（PR 作成・指摘で停止・実機確認待ち・失敗）と、マージ・開いた PR・作った / 閉じた Issue・既定ブランチへのコミット。「AI でまとめる」で Claude が文章の日報にする |

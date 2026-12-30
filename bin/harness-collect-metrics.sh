@@ -1,6 +1,12 @@
 #!/bin/bash
 # harness-collect-metrics.sh — ログと GitHub から現状を集めて JSON で出す。
-# 使い方: harness-collect-metrics [owner/repo]
+# 使い方: harness-collect-metrics [owner/repo ...]
+#   引数があればそのリポジトリだけ。無ければ、git リポジトリの中ならそのリポジトリ、
+#   外なら登録済みのリポジトリすべて (config.sh の REPOS + repos.txt)。
+#
+# エージェントの実行ログ (~/.claude-harness/logs/issue-N-時刻.log) には、どの
+# リポジトリの実行かが書かれていない。spawn-agents が横に置く issue-N-時刻.repo を読み、
+# 無ければ (古いログ) nightly のログの「── owner/repo ──」と「Issue #N 開始」から割り出す。
 set -uo pipefail
 
 # シンボリックリンク (/usr/local/bin/*) 経由で呼ばれても実体の位置を求める。
@@ -19,119 +25,206 @@ HARNESS_ROOT=$(cd -P "$(dirname "$_harness_self")/.." && pwd)
 # shellcheck source=../lib/common.sh
 . "$HARNESS_ROOT/lib/common.sh"
 
-REPO_FLAG=""
-[ -n "${1:-}" ] && REPO_FLAG="--repo $1"
+harness_require python3
 
-# ファイルの更新時刻(epoch)とサイズ。BSD stat と GNU stat の両方に対応する。
-file_mtime() { stat -f '%m' "$1" 2>/dev/null || stat -c '%Y' "$1" 2>/dev/null || echo 0; }
-file_size()  { stat -f '%z' "$1" 2>/dev/null || stat -c '%s' "$1" 2>/dev/null || echo 0; }
-epoch_to_iso() { date -r "$1" -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null \
-                 || date -u -d "@$1" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo ""; }
-
-total_runs=0
-success_runs=0
-failed_runs=0
-
-if [ -d "$LOG_DIR" ]; then
-  while IFS= read -r log_file; do
-    [ -f "$log_file" ] || continue
-    total_runs=$((total_runs + 1))
-    # 認証切れなどで仕事を始める前に落ちたものは、AGENT_DONE があっても失敗に数える
-    # (2026-12 以前の spawn-agents は、それも AGENT_DONE で終えていた)
-    if grep -q "AGENT_DONE:" "$log_file" 2>/dev/null \
-        && ! harness_claude_failure_reason "$log_file" >/dev/null; then
-      success_runs=$((success_runs + 1))
-    else
-      failed_runs=$((failed_runs + 1))
-    fi
-  done < <(find "$LOG_DIR" -name "issue-*.log" -type f 2>/dev/null | head -200)
+MODE=single
+if [ $# -eq 0 ]; then
+  slug=$(git remote get-url origin 2>/dev/null | sed 's|.*github.com[:/]||; s|\.git$||')
+  if [ -n "$slug" ]; then
+    set -- "$slug"
+  else
+    MODE=all
+    # shellcheck disable=SC2046
+    set -- $("$HARNESS_ROOT/bin/harness-review-data.sh" --repos 2>/dev/null)
+  fi
 fi
 
-sessions_today=0
-sessions_total=0
-if [ -f "$LOG_DIR/sessions.log" ]; then
-  sessions_total=$(wc -l < "$LOG_DIR/sessions.log" | tr -d ' ')
-  sessions_today=$(grep -c "^\[$(date '+%Y-%m-%d')" "$LOG_DIR/sessions.log" 2>/dev/null | tr -d ' ')
-fi
+MODE="$MODE" LOG_DIR="$LOG_DIR" NIGHTLY_LOGS="$HARNESS_DIR/nightly/logs" \
+WORKTREES_BASE="${WORKTREES_BASE:-$HOME/worktrees}" exec python3 -c '
+import json, os, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-auto_commits_total=0
-if [ -f "$LOG_DIR/auto-commit.log" ]; then
-  auto_commits_total=$(wc -l < "$LOG_DIR/auto-commit.log" | tr -d ' ')
-fi
+MODE = os.environ["MODE"]
+REPOS = sys.argv[1:]
+LOG_DIR = Path(os.environ["LOG_DIR"])
+NIGHTLY = Path(os.environ["NIGHTLY_LOGS"])
+WORKTREES = Path(os.environ["WORKTREES_BASE"])
+RECENT_LOGS = 200
+LOCAL = datetime.now().astimezone().tzinfo
 
-active_worktrees=0
-if [ -d "${WORKTREES_BASE:-$HOME/worktrees}" ]; then
-  active_worktrees=$(find "${WORKTREES_BASE:-$HOME/worktrees}" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')
-fi
 
-open_issues=0
-open_prs=0
-merged_today=0
-repo_name="(no repo)"
-if git rev-parse --git-dir >/dev/null 2>&1; then
-  repo_name=$(git remote get-url origin 2>/dev/null | sed 's|.*github.com[:/]||; s|\.git$||' || echo "(no remote)")
-  # shellcheck disable=SC2086  # REPO_FLAG は "--repo x" として分割させたい
-  open_issues=$(gh issue list --state open --limit 200 --json number $REPO_FLAG 2>/dev/null | jq 'length' 2>/dev/null || echo 0)
-  # shellcheck disable=SC2086
-  open_prs=$(gh pr list --state open --limit 200 --json number $REPO_FLAG 2>/dev/null | jq 'length' 2>/dev/null || echo 0)
-  today_start=$(date -u '+%Y-%m-%dT00:00:00Z')
-  # shellcheck disable=SC2086
-  merged_today=$(gh pr list --state merged --limit 100 --json mergedAt $REPO_FLAG 2>/dev/null | \
-    jq "[.[] | select(.mergedAt >= \"$today_start\")] | length" 2>/dev/null || echo 0)
-fi
+# ---- エージェントの実行ログ ------------------------------------------------
+AUTH = re.compile(r"Failed to authenticate|OAuth session expired|OAuth token has expired|"
+                  r"Invalid API key|Please run /login|authentication_error", re.I)
+LIMIT = re.compile(r"usage limit reached|hit your limit|rate_limit_error", re.I)
+NOISE = re.compile(r"^\s*$|^AGENT_(DONE|TIMEOUT|FAILED):")
 
-recent_array="[]"
-if [ -d "$LOG_DIR" ]; then
-  tmpfile=$(mktemp)
-  find "$LOG_DIR" -name "issue-*.log" -type f 2>/dev/null | \
-    while IFS= read -r f; do printf '%s %s\n' "$(file_mtime "$f")" "$f"; done | \
-    sort -rn | head -10 | while read -r mtime path; do
-      issue=$(basename "$path" | grep -oE 'issue-[0-9]+' | grep -oE '[0-9]+' | head -1)
-      status="failed"
-      grep -q "AGENT_DONE:" "$path" 2>/dev/null \
-        && ! harness_claude_failure_reason "$path" >/dev/null && status="success"
-      size=$(file_size "$path")
-      ts=$(epoch_to_iso "$mtime")
-      printf '{"issue":%s,"status":"%s","size":%s,"timestamp":"%s"}\n' \
-        "${issue:-0}" "$status" "$size" "$ts"
-    done > "$tmpfile"
-  recent_array=$(jq -s . "$tmpfile" 2>/dev/null || echo "[]")
-  rm -f "$tmpfile"
-fi
 
-by_issue_array="[]"
-if [ -d "$LOG_DIR" ]; then
-  tmpfile=$(mktemp)
-  find "$LOG_DIR" -name "issue-*.log" -type f 2>/dev/null | \
-    sed -E 's/.*issue-([0-9]+)-.*/\1/' | sort | uniq -c | sort -rn | head -10 | \
-    awk '{printf "{\"issue\":%s,\"attempts\":%s}\n", $2, $1}' > "$tmpfile"
-  by_issue_array=$(jq -s . "$tmpfile" 2>/dev/null || echo "[]")
-  rm -f "$tmpfile"
-fi
+def run_status(text):
+    """success / failed / blocked。blocked はログイン切れ・使用量の上限で、
+    始める前に止まったもの (lib/common.sh の harness_claude_failure_reason と同じ判定)。
+    エージェントの出来とは関係ないので、成功率の分母に入れない。"""
+    body = [l for l in text.splitlines() if not NOISE.match(l)]
+    if len(body) <= 3 and (AUTH.search(text) or LIMIT.search(text)):
+        return "blocked"
+    return "success" if "AGENT_DONE:" in text else "failed"
 
-success_rate=0
-if [ "$total_runs" -gt 0 ]; then
-  success_rate=$(awk "BEGIN { printf \"%.1f\", $success_runs * 100 / $total_runs }")
-fi
 
-cat << JSON
-{
-  "timestamp": "$(date -u '+%Y-%m-%dT%H:%M:%SZ')",
-  "repo": "$repo_name",
-  "summary": {
-    "total_runs": $total_runs,
-    "success_runs": $success_runs,
-    "failed_runs": $failed_runs,
-    "success_rate": $success_rate,
-    "sessions_total": $sessions_total,
-    "sessions_today": $sessions_today,
-    "auto_commits_total": $auto_commits_total,
-    "active_worktrees": $active_worktrees,
-    "open_issues": $open_issues,
-    "open_prs": $open_prs,
-    "merged_today": $merged_today
-  },
-  "recent_runs": $recent_array,
-  "top_issues": $by_issue_array
-}
-JSON
+LOG_RE = re.compile(r"issue-(\d+)-(\d{8}_\d{6})\.log$")
+
+
+def nightly_sections():
+    """nightly のログから (リポジトリの区切りの時刻, リポジトリ, その区切りで始めた Issue)。"""
+    out = []
+    if not NIGHTLY.is_dir():
+        return out
+    for p in sorted(NIGHTLY.glob("run-*.log"))[-400:]:
+        cur = None
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            m = re.match(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] ── (\S+/\S+) ──", line)
+            if m:
+                cur = (datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"), m.group(2), set())
+                out.append(cur)
+                continue
+            m = re.search(r"Issue #(\d+) 開始", line)
+            if m and cur:
+                cur[2].add(int(m.group(1)))
+    return out
+
+
+SECTIONS = None
+
+
+def repo_of(path, issue, stamp):
+    side = path.with_suffix(".repo")
+    try:
+        name = side.read_text(encoding="utf-8").strip()
+        if name:
+            return name
+    except OSError:
+        pass
+    global SECTIONS
+    if SECTIONS is None:
+        SECTIONS = nightly_sections()
+    try:
+        t = datetime.strptime(stamp, "%Y%m%d_%H%M%S")
+    except ValueError:
+        return None
+    best = None
+    for start, repo, issues in SECTIONS:
+        # spawn-agents はリポジトリの区切りを書いた直後に起動し、その時刻をログ名にする
+        if issue in issues and start <= t + timedelta(minutes=2) and (best is None or start > best[0]):
+            best = (start, repo)
+    return best[1] if best else None
+
+
+runs = []
+if LOG_DIR.is_dir():
+    logs = []
+    for p in LOG_DIR.glob("issue-*.log"):
+        m = LOG_RE.search(p.name)
+        if not m:
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        logs.append((st.st_mtime, st.st_size, p, int(m.group(1)), m.group(2)))
+    logs.sort(reverse=True)
+    for mtime, size, p, issue, stamp in logs[:RECENT_LOGS]:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        runs.append({"issue": issue, "repo": repo_of(p, issue, stamp),
+                     "status": run_status(text), "size": size,
+                     "timestamp": datetime.fromtimestamp(mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+
+# 1 つのリポジトリを見ているときは、そのリポジトリの実行だけ数える
+if MODE == "single":
+    runs = [r for r in runs if r["repo"] in REPOS]
+
+
+# ---- GitHub ---------------------------------------------------------------
+def gh(args):
+    r = subprocess.run(["gh"] + args, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or "gh failed").strip()[-200:])
+    return json.loads(r.stdout or "[]")
+
+
+today = datetime.now(LOCAL).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def repo_counts(repo):
+    out = {"repo": repo, "open_issues": 0, "open_prs": 0, "merged_today": 0}
+    try:
+        out["open_issues"] = len(gh(["issue", "list", "-R", repo, "--state", "open",
+                                     "--limit", "500", "--json", "number"]))
+        out["open_prs"] = len(gh(["pr", "list", "-R", repo, "--state", "open",
+                                  "--limit", "200", "--json", "number"]))
+        merged = gh(["pr", "list", "-R", repo, "--state", "merged", "--limit", "100",
+                     "--json", "mergedAt"])
+        out["merged_today"] = sum(
+            1 for p in merged if p.get("mergedAt")
+            and datetime.fromisoformat(p["mergedAt"].replace("Z", "+00:00")) >= today)
+    except Exception as e:  # 1 つ取れなくても他は出す
+        out["error"] = str(e)
+    mine = [r for r in runs if r["repo"] == repo]
+    out["runs"] = sum(1 for r in mine if r["status"] != "blocked")
+    out["success_runs"] = sum(1 for r in mine if r["status"] == "success")
+    return out
+
+
+with ThreadPoolExecutor(max_workers=max(1, min(8, len(REPOS)))) as ex:
+    repos = list(ex.map(repo_counts, REPOS))
+
+
+# ---- その他 ---------------------------------------------------------------
+def count_lines(p, prefix=None):
+    try:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0
+    return sum(1 for l in lines if prefix is None or l.startswith(prefix))
+
+
+total = len(runs)
+success = sum(1 for r in runs if r["status"] == "success")
+blocked = sum(1 for r in runs if r["status"] == "blocked")
+judged = total - blocked
+attempts = {}
+for r in runs:
+    k = (r["repo"], r["issue"])
+    attempts[k] = attempts.get(k, 0) + 1
+top = sorted(attempts.items(), key=lambda kv: -kv[1])[:10]
+
+print(json.dumps({
+    "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "mode": MODE,
+    "repo": REPOS[0] if MODE == "single" and REPOS else "すべてのリポジトリ (%d)" % len(REPOS),
+    "summary": {
+        "total_runs": total,
+        "success_runs": success,
+        "failed_runs": judged - success,
+        "blocked_runs": blocked,
+        "success_rate": round(success * 100 / judged, 1) if judged else 0,
+        "sessions_total": count_lines(LOG_DIR / "sessions.log"),
+        "sessions_today": count_lines(LOG_DIR / "sessions.log", "[" + datetime.now().strftime("%Y-%m-%d")),
+        "auto_commits_total": count_lines(LOG_DIR / "auto-commit.log"),
+        "active_worktrees": sum(1 for p in WORKTREES.iterdir() if p.is_dir()) if WORKTREES.is_dir() else 0,
+        "open_issues": sum(r["open_issues"] for r in repos),
+        "open_prs": sum(r["open_prs"] for r in repos),
+        "merged_today": sum(r["merged_today"] for r in repos),
+    },
+    "repos": repos,
+    "recent_runs": runs[:10],
+    "top_issues": [{"repo": k[0], "issue": k[1], "attempts": n} for k, n in top],
+}, ensure_ascii=False))
+' "$@"

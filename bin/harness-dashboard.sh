@@ -344,13 +344,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
         if parsed.path == "/api/metrics":
             params = parse_qs(parsed.query)
+            # repo を省くと、登録済みのリポジトリすべてを集計する
             repo = params.get("repo", [""])[0]
-            cwd = params.get("cwd", [str(Path.home())])[0]
+            if repo and not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
+                self._json(400, {"error": "リポジトリ名が不正です"})
+                return
             args = [COLLECT_SCRIPT] + ([repo] if repo else [])
-            run_cwd = cwd if Path(cwd).is_dir() else str(Path.home())
+            run_cwd = str(Path.home())
             try:
                 r = subprocess.run(args, capture_output=True, text=True,
-                                   timeout=20, cwd=run_cwd)
+                                   timeout=60, cwd=run_cwd)
                 if r.returncode == 0:
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
