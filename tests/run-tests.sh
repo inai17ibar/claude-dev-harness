@@ -1321,9 +1321,15 @@ if should_run "preview"; then
     # テストのアプリは逆引きしない TCPServer で立てる
     cat > app.py << 'APP'
 import http.server, os, socketserver
+class H(http.server.SimpleHTTPRequestHandler):
+    def do_POST(self):  # 中継がアプリに渡した Origin と Host を返す
+        body = ("%s|%s" % (self.headers.get("Origin"), self.headers.get("Host"))).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 socketserver.TCPServer.allow_reuse_address = True
-socketserver.TCPServer(("127.0.0.1", int(os.environ["PORT"])),
-                       http.server.SimpleHTTPRequestHandler).serve_forever()
+socketserver.TCPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
 APP
     printf '%s\n' '{"kind":"web","build":["echo built > built.txt"],"start":"exec python3 app.py"}' > .harness/preview.json
     git add -A && git -c user.email=a@b -c user.name=t commit -qm init
@@ -1374,6 +1380,15 @@ EOF
   assert_eq "200" "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: mini.example.ts.net:$base" -H 'Tailscale-User-Login: me@example.com' "$proxy")" \
     "持ち主のログインなら通す"
   assert_eq "403" "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "$proxy")" "知らないホスト名は通さない"
+  via() {  # via <Origin>  プレビューの URL から POST したとき、アプリに届いた Origin|Host
+    curl -s -X POST -H "Host: mini.example.ts.net:$base" -H 'Tailscale-User-Login: me@example.com' \
+      -H "Origin: $1" -d x "$proxy"
+  }
+  app="127.0.0.1:$((base + 20000))"
+  assert_eq "http://$app|$app" "$(via "https://mini.example.ts.net:$base")" \
+    "プレビュー自身の URL からの Origin と Host は、アプリには 127.0.0.1 に見せる"
+  assert_eq "https://evil.example|$app" "$(via "https://evil.example")" \
+    "よそのサイトの Origin は書き換えない (アプリの CSRF 対策に任せる)"
   assert_eq "serve --bg --https=$base http://127.0.0.1:$((base + 10000))" "$(cat "$t/ts.log")" \
     "tailscale serve は自分の枠の番号だけを開く"
 
@@ -1440,7 +1455,7 @@ EOF
   kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
 
   pv stop "$base" >/dev/null 2>&1
-  unset -f pv wait_state post
+  unset -f pv wait_state post via
   rm -rf "$t"
 fi
 
