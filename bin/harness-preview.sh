@@ -418,6 +418,12 @@ def make_proxy(app_port, files, meta):
         daemon_threads = True
         allow_reuse_address = True
 
+        def server_bind(self):
+            # HTTPServer は bind のたびに socket.getfqdn() で逆引きする。名前解決の
+            # 設定によってはこれが 35 秒かかり、その間 listen しない (Mac mini で実測)
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
+
     return Server, Proxy
 
 
