@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harness Progress</title>
+<style>
+  :root {
+    --ground: #eef1f2; --surface: #fff; --surface-2: #f6f8f9;
+    --ink: #101519; --ink-muted: #56646d; --ink-faint: #7d8b94;
+    --border: #d3dade; --border-soft: #e3e9ec;
+    --act: #0d6a6a; --act-bg: #e2efee;
+    --warn: #a5561b; --warn-bg: #f6eae0;
+    --stop: #a3342b; --stop-bg: #f7e6e4;
+    --ok: #1f7a4d; --ok-bg: #e4f1ea;
+    --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, 'Hiragino Sans', 'Noto Sans JP', sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ground: #0e1316; --surface: #161d21; --surface-2: #1b2429;
+      --ink: #e3eaee; --ink-muted: #94a4ae; --ink-faint: #74848e;
+      --border: #28333a; --border-soft: #212b31;
+      --act: #52b8b0; --act-bg: #10302f;
+      --warn: #d68e52; --warn-bg: #33220f;
+      --stop: #e0736a; --stop-bg: #331a17;
+      --ok: #4fb87e; --ok-bg: #12301f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--ground); color: var(--ink);
+         font-family: var(--sans); font-size: 15px; line-height: 1.6; }
+  .wrap { max-width: 980px; margin: 0 auto; padding-inline: 18px; padding-block: 28px 64px; }
+
+  header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 10px; }
+  h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; }
+  .nav { display: flex; gap: 12px; }
+  .nav a { color: var(--act); text-decoration: none; font-size: 13px; }
+  .nav a:hover { text-decoration: underline; }
+  .meta { color: var(--ink-faint); font-size: 12.5px; font-family: var(--mono); margin-left: auto; }
+
+  button { font-family: inherit; font-size: 13px; border-radius: 5px; cursor: pointer;
+           border: 1px solid var(--border); background: var(--surface); color: var(--ink);
+           padding: 5px 11px; }
+  button:hover { border-color: var(--act); color: var(--act); }
+  button:focus-visible { outline: 2px solid var(--act); outline-offset: 2px; }
+
+  .banner { border-radius: 8px; padding: 10px 14px; margin: 12px 0; font-size: 14px;
+            border: 1px solid var(--border); background: var(--surface); }
+  .banner.stop { background: var(--stop-bg); color: var(--stop); border-color: var(--stop); }
+  .banner.act { background: var(--act-bg); color: var(--act); border-color: var(--act); }
+  .banner .sub { color: inherit; opacity: .8; }
+
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin: 14px 0 4px; }
+  .tabs button { border-radius: 14px; padding: 3px 12px; font-size: 12.5px; }
+  .tabs button[aria-pressed="true"] { background: var(--act-bg); border-color: var(--act);
+                                      color: var(--act); font-weight: 600; }
+  .tabs .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+               margin-left: 6px; vertical-align: middle; }
+  .dot.stop { background: var(--stop); } .dot.warn { background: var(--warn); }
+  .dot.act { background: var(--act); }
+
+  .repo { background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+          padding: 14px 16px 10px; margin-top: 14px; }
+  .repo h2 { font-size: 16px; margin: 0; font-family: var(--mono); font-weight: 600; }
+  .repo h2 a { color: inherit; text-decoration: none; }
+  .repo h2 a:hover { color: var(--act); }
+  .repo.idle { padding-bottom: 12px; }
+  .repo .err { color: var(--stop); font-size: 13px; margin-top: 6px; }
+
+  .counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+            gap: 6px; margin: 10px 0 6px; }
+  .count { background: var(--surface-2); border: 1px solid var(--border-soft); border-radius: 6px;
+           padding: 6px 9px; }
+  .count .n { font-family: var(--mono); font-size: 19px; font-weight: 600; line-height: 1.2; }
+  .count .l { font-size: 11.5px; color: var(--ink-muted); }
+  .count.stop .n { color: var(--stop); } .count.warn .n { color: var(--warn); }
+  .count.act .n { color: var(--act); } .count.ok .n { color: var(--ok); }
+  .count.zero .n { color: var(--ink-faint); font-weight: 400; }
+
+  .group { margin-top: 10px; }
+  .group h3 { font-size: 12px; margin: 0 0 4px; color: var(--ink-faint); letter-spacing: .04em; }
+  .item { display: flex; gap: 9px; align-items: baseline; flex-wrap: wrap;
+          padding: 7px 0; border-top: 1px solid var(--border-soft); }
+  .item:first-of-type { border-top: 0; }
+  .num { font-family: var(--mono); font-size: 12.5px; color: var(--ink-faint); white-space: nowrap; }
+  .num a { color: inherit; text-decoration: none; }
+  .num a:hover { color: var(--act); text-decoration: underline; }
+  .title { flex: 1; min-width: 200px; font-size: 14px; }
+  .why { flex-basis: 100%; font-size: 12.5px; color: var(--ink-muted); padding-left: 2px; }
+
+  .tag { font-family: var(--mono); font-size: 11px; padding: 2px 7px; border-radius: 3px; white-space: nowrap; }
+  .t-warn { background: var(--warn-bg); color: var(--warn); }
+  .t-stop { background: var(--stop-bg); color: var(--stop); }
+  .t-ok { background: var(--ok-bg); color: var(--ok); }
+  .t-act { background: var(--act-bg); color: var(--act); }
+  .t-dim { background: var(--surface-2); color: var(--ink-faint); }
+
+  details { margin-top: 8px; }
+  summary { cursor: pointer; font-size: 13px; color: var(--act); padding: 4px 0; }
+
+  .status { padding: 30px 2px; color: var(--ink-muted); }
+  .empty { color: var(--ink-faint); font-size: 13px; padding: 6px 0 4px; }
+
+  @media (max-width: 600px) {
+    .wrap { padding-inline: 12px; padding-block: 18px 48px; }
+    .meta { margin-left: 0; flex-basis: 100%; }
+    .title { min-width: 0; flex-basis: 100%; order: 3; }
+    .why { order: 4; }
+    .counts { grid-template-columns: repeat(4, 1fr); gap: 5px; }
+    .count { padding: 5px 7px; }
+    .count .n { font-size: 16px; }
+    .count .l { font-size: 10.5px; line-height: 1.3; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <h1>Harness Progress</h1>
+    <span class="nav"><a href="/review">レビュー →</a><a href="/">メトリクス →</a></span>
+    <span class="meta" id="meta"></span>
+  </header>
+  <button id="reload">再読み込み</button>
+
+  <div id="banner"></div>
+  <div id="status" class="status">読み込み中…</div>
+  <div id="tabs" class="tabs" hidden></div>
+  <div id="board"></div>
+
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+function link(href, text) {
+  const a = el("a", "", text);
+  a.href = href; a.target = "_blank"; a.rel = "noopener";
+  return a;
+}
+
+// stage → [グループ, タグの色, 表示名]
+const STAGE = {
+  implementing: ["now",   "t-act",  "実装中"],
+  pr_review:    ["now",   "t-act",  "PR作成・レビュー中"],
+  attention:    ["stuck", "t-stop", "要対応"],
+  conflict:     ["stuck", "t-stop", "コンフリクト"],
+  ci_failed:    ["stuck", "t-stop", "CI失敗"],
+  failed:       ["stuck", "t-stop", "失敗"],
+  findings:     ["human", "t-warn", "レビュー指摘あり"],
+  device:       ["human", "t-warn", "実機確認待ち"],
+  reviewing:    ["auto",  "t-dim",  "自動レビュー待ち"],
+  ci_running:   ["auto",  "t-dim",  "CI実行中"],
+  draft:        ["auto",  "t-dim",  "Draft"],
+  ready:        ["auto",  "t-ok",   "自動マージ待ち"],
+  queued:       ["queue", "t-dim",  "順番待ち"],
+};
+const GROUPS = [
+  ["now",   "実行中",               "act"],
+  ["stuck", "詰まり",               "stop"],
+  ["human", "確認待ち",             "warn"],
+  ["auto",  "自動で進行中",         "ok"],
+  ["queue", "順番待ち",             ""],
+];
+
+function failureText(f) {
+  if (!f) return "";
+  if (f.type === "agent_timeout") return "時間切れで止まりました";
+  if (f.reason === "auth") return "claude のログインが切れていました";
+  if (f.reason === "limit") return "claude の使用量の上限で止まりました";
+  const stage = { agent: "実装", push: "push", pr_create: "PR作成",
+                  review_gate: "レビュー", review_diff: "レビュー" }[f.stage] || f.stage || "";
+  return (stage ? stage + "の段階で" : "") + "失敗しました";
+}
+function when(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return isNaN(d) ? iso : d.toLocaleString("ja-JP", { month: "numeric", day: "numeric",
+                                                      hour: "2-digit", minute: "2-digit" });
+}
+
+function itemRow(repo, it) {
+  const [, cls, label] = STAGE[it.stage] || ["queue", "t-dim", it.stage];
+  const row = el("div", "item");
+  const num = el("span", "num");
+  num.append(link(it.url || `https://github.com/${repo}/issues/${it.issue}`, "#" + it.issue));
+  row.append(num, el("span", "tag " + cls, label), el("span", "title", it.title));
+  if (it.pr && it.stage !== "device" && it.pr.labels.includes("needs-device-check")) {
+    row.append(el("span", "tag t-warn", "実機確認も必要"));
+  }
+  if (it.pr) {
+    const p = el("span", "num");
+    p.append(link(it.pr.url, "PR #" + it.pr.number));
+    row.append(p);
+  }
+  if (it.stage === "failed") {
+    row.append(el("span", "why", failureText(it.failure) + (it.failure && it.failure.at
+      ? `（${when(it.failure.at)} の nightly）` : "")));
+  } else if (it.stage === "findings") {
+    row.append(el("span", "why", "レビューの指摘を読み、問題なければ /review で承認するとマージに進みます"));
+  } else if (it.stage === "device") {
+    row.append(el("span", "why", "実機で確かめて needs-device-check を外し、Ready にするとマージに進みます"));
+  }
+  return row;
+}
+
+function repoCard(r) {
+  const card = el("section", "repo");
+  card.dataset.repo = r.repo;
+  const h = el("h2");
+  h.append(link(`https://github.com/${r.repo}`, r.repo));
+  card.append(h);
+  if (r.error) {
+    card.append(el("div", "err", "取得できませんでした: " + r.error));
+    return card;
+  }
+
+  const by = {};
+  GROUPS.forEach(([g]) => (by[g] = []));
+  r.items.forEach((it) => by[(STAGE[it.stage] || ["queue"])[0]].push(it));
+
+  if (!r.items.length && !r.merged.length) {
+    card.classList.add("idle");
+    card.append(el("div", "empty", `automation の Issue はありません（idea ${r.ideas} 件）`));
+    return card;
+  }
+
+  const counts = el("div", "counts");
+  const tile = (n, label, tone) => {
+    const c = el("div", "count " + (n ? tone : "zero"));
+    c.append(el("div", "n", String(n)), el("div", "l", label));
+    counts.append(c);
+  };
+  GROUPS.forEach(([g, label, tone]) => tile(by[g].length, label, tone));
+  tile(r.merged.length, "7日でマージ", "ok");
+  tile(r.ideas, "idea", "");
+  card.append(counts);
+
+  GROUPS.forEach(([g, label]) => {
+    const items = by[g];
+    if (!items.length) return;
+    const box = el("div", "group");
+    // 順番待ちは数が多いので畳む
+    if (g === "queue" && items.length > 3) {
+      const d = el("details");
+      d.append(el("summary", "", `順番待ち ${items.length} 件を表示`));
+      items.forEach((it) => d.append(itemRow(r.repo, it)));
+      box.append(d);
+    } else {
+      box.append(el("h3", "", label));
+      items.forEach((it) => box.append(itemRow(r.repo, it)));
+    }
+    card.append(box);
+  });
+  if (r.merged.length) {
+    const d = el("details");
+    d.append(el("summary", "", `7日間でマージされた PR ${r.merged.length} 件`));
+    r.merged.forEach((m) => {
+      const row = el("div", "item");
+      const num = el("span", "num");
+      num.append(link(m.url, "PR #" + m.number));
+      row.append(num, el("span", "tag t-ok", "マージ済み " + when(m.mergedAt)), el("span", "title", m.title));
+      d.append(row);
+    });
+    card.append(d);
+  }
+  return card;
+}
+
+function repoTone(r) {
+  if (r.error) return "stop";
+  const groups = r.items.map((it) => (STAGE[it.stage] || ["queue"])[0]);
+  if (groups.includes("stuck")) return "stop";
+  if (groups.includes("human")) return "warn";
+  if (groups.includes("now")) return "act";
+  return "";
+}
+
+function renderBanner(n) {
+  const b = $("banner");
+  b.replaceChildren();
+  if (!n.has_logs) return;  // nightly を回していないマシン
+  const last = n.last_run || {};
+  let cls = "banner", text;
+  if (n.running) {
+    cls += " act";
+    text = "nightly 実行中" + (n.active_repos && n.active_repos.length
+      ? "（" + n.active_repos.join(", ") + "）" : "");
+  } else if (last.auth_failed && last.status !== "success") {
+    cls += " stop";
+    text = "nightly が止まっています: claude のログインが切れています（Mac mini で claude を起動して /login）";
+  } else if (last.halted) {
+    cls += " stop";
+    text = "nightly が止まっています: 3 回連続で失敗したため、手動で確認するまで動きません";
+  } else if (last.status === "failed") {
+    cls += " stop";
+    text = "直近の nightly は失敗しました";
+  } else {
+    text = "直近の nightly: " + ({ success: "完了", no_work: "対象なし" }[last.status] || last.status || "不明");
+  }
+  const div = el("div", cls, text);
+  if (last.started) div.append(el("span", "sub", "　" + when(last.started) + " 開始"));
+  b.append(div);
+}
+
+let current = location.hash.replace(/^#/, "") || "";
+function applyFilter() {
+  document.querySelectorAll("#board .repo").forEach((c) => {
+    c.hidden = current !== "" && c.dataset.repo !== current;
+  });
+  document.querySelectorAll("#tabs button").forEach((b) => {
+    b.setAttribute("aria-pressed", String(b.dataset.repo === current));
+  });
+}
+
+async function load() {
+  $("status").textContent = "読み込み中…（GitHub に問い合わせています）";
+  $("status").hidden = false;
+  try {
+    const res = await fetch("/api/progress");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "取得に失敗しました");
+
+    renderBanner(data.nightly || {});
+
+    const tabs = $("tabs");
+    tabs.replaceChildren();
+    const tab = (repo, label, tone) => {
+      const b = el("button", "", label);
+      b.dataset.repo = repo;
+      if (tone) b.append(el("span", "dot " + tone));
+      b.onclick = () => { current = repo; history.replaceState(null, "", repo ? "#" + repo : "#"); applyFilter(); };
+      tabs.append(b);
+    };
+    tab("", "すべて");
+    data.repos.forEach((r) => tab(r.repo, r.repo.split("/").pop(), repoTone(r)));
+    tabs.hidden = data.repos.length < 2;
+
+    // 詰まり・確認待ちのあるリポジトリを上に
+    const order = { stop: 0, warn: 1, act: 2, "": 3 };
+    const repos = data.repos.slice().sort((a, b) => order[repoTone(a)] - order[repoTone(b)]);
+    $("board").replaceChildren(...repos.map(repoCard));
+    if (current && !data.repos.some((r) => r.repo === current)) current = "";
+    applyFilter();
+
+    $("meta").textContent = "取得 " + when(data.generated);
+    $("status").hidden = true;
+  } catch (e) {
+    $("status").textContent = "エラー: " + e.message;
+  }
+}
+
+$("reload").onclick = load;
+load();
+</script>
+</body>
+</html>

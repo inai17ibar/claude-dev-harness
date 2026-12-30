@@ -540,6 +540,8 @@ if should_run "dashboard-access"; then
   assert_eq "200" "$(code "127.0.0.1:$dash_port")" "127.0.0.1 でも開ける"
   assert_eq "200" "$(code mini.example.ts.net me@example.com)" "持ち主の端末から tailscale 経由で開ける"
   assert_eq "200" "$(code mini.example.ts.net me@example.com /review)" "持ち主ならレビュー画面も開ける"
+  assert_eq "200" "$(code mini.example.ts.net me@example.com /progress)" "持ち主なら進捗画面も開ける"
+  assert_eq "403" "$(code mini.example.ts.net other@example.com /api/progress)" "他人には進捗も返さない"
   assert_eq "403" "$(code mini.example.ts.net)" "ユーザーの付かない中継 (タグ付き端末) は弾く"
   assert_eq "403" "$(code mini.example.ts.net other@example.com /review)" \
     "tailnet を共有している他人には、トークン入りのレビュー画面を返さない"
@@ -897,6 +899,99 @@ CFG
   assert_eq "0" "$(run_after '[x] ❌ 何かの失敗\nFINAL_STATUS=failed')" \
     "nightly-loop: ふつうの失敗が3回続いたら止める"
   unset -f run_after
+  rm -rf "$t"
+fi
+
+# ---- 進捗画面のデータ -----------------------------------------------------
+group "harness-progress-data — Issue が今どこにいるか"
+# GitHub の状態と nightly のログを突き合わせる。gh は PATH の偽物で差し替え、
+# ログは nightly が実際に書く形式で置く。
+if should_run "progress-data"; then
+  t=$(mktemp -d)
+  mkdir -p "$t/bin" "$t/h/nightly/logs"
+  echo "o/r" > "$t/h/repos.txt"
+  now_iso=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+  cat > "$t/bin/gh" << EOF
+#!/bin/bash
+case "\$*" in
+  *"issue list"*"--label automation"*)
+    echo '[{"number":1,"title":"実装中","url":"u1","createdAt":"$now_iso"},
+           {"number":2,"title":"指摘あり","url":"u2","createdAt":"$now_iso"},
+           {"number":3,"title":"ログイン切れで失敗","url":"u3","createdAt":"$now_iso"},
+           {"number":4,"title":"待ち","url":"u4","createdAt":"$now_iso"},
+           {"number":5,"title":"レビュー中","url":"u5","createdAt":"$now_iso"}]' ;;
+  *"pr list"*"--state open"*)
+    echo '[{"number":12,"title":"p2","url":"pu2","headRefName":"agent/issue-2-x","isDraft":true,
+            "labels":[{"name":"review-findings"},{"name":"needs-device-check"}],"mergeable":"MERGEABLE","statusCheckRollup":[]},
+           {"number":15,"title":"p5","url":"pu5","headRefName":"agent/issue-5-x","isDraft":true,
+            "labels":[{"name":"review-pending"}],"mergeable":"MERGEABLE",
+            "statusCheckRollup":[{"__typename":"CheckRun","status":"COMPLETED","conclusion":"SUCCESS"}]},
+           {"number":16,"title":"人の PR","url":"pu6","headRefName":"feature/x","isDraft":false,"labels":[],"mergeable":"MERGEABLE","statusCheckRollup":[]}]' ;;
+  *"pr list"*"--state merged"*)
+    echo '[{"number":10,"title":"m","url":"mu","headRefName":"agent/issue-9-x","mergedAt":"$now_iso"},
+           {"number":8,"title":"old","url":"mo","headRefName":"agent/issue-7-x","mergedAt":"2020-01-01T00:00:00Z"}]' ;;
+  *"issue list"*"--label idea"*)
+    echo '[{"number":20,"labels":[{"name":"idea"}]},{"number":4,"labels":[{"name":"idea"},{"name":"automation"}]}]' ;;
+  *) echo '[]' ;;
+esac
+EOF
+  chmod +x "$t/bin/gh"
+  # 古い回: #3 がログイン切れで失敗
+  cat > "$t/h/nightly/logs/run-20261229_020000.log" << 'EOF'
+[2026-12-29 02:00:00] ── o/r ──
+[02:00:01] ▶️  Issue #3 開始: x
+[02:00:05] ❌ Issue #3: claude のログインが切れています (claude を起動して /login)
+HARNESS_EVENT:failed issue=3 stage=agent reason=auth
+[2026-12-29 02:00:09] 📊 サマリー作成...
+FINAL_STATUS=success
+EOF
+  # 今動いている回: #1 を実装中。#2 はこの回で PR まで済んでいる
+  cat > "$t/h/nightly/logs/run-20261230_020000.log" << 'EOF'
+[2026-12-30 02:00:00] ── o/r ──
+[02:00:01] ▶️  Issue #2 開始: x
+HARNESS_EVENT:agent_done issue=2
+HARNESS_EVENT:held issue=2 pr=12 url=pu2
+[02:10:01] ▶️  Issue #1 開始: x
+EOF
+  mkdir -p "$t/h/nightly/.lock"
+  sleep 300 & lock_pid=$!
+  echo "$lock_pid" > "$t/h/nightly/.lock/pid"
+
+  out=$(PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-progress-data.sh" 2>"$t/err")
+  stage() { printf '%s' "$out" | jq -r --argjson n "$1" '.repos[0].items[] | select(.issue == $n) | .stage'; }
+  assert_eq "implementing" "$(stage 1)" "nightly が今書いている Issue は「実装中」"
+  assert_eq "findings" "$(stage 2)" "指摘ありの PR は「レビュー指摘あり」(実機確認より先に見せる)"
+  assert_eq "failed" "$(stage 3)" "PR が無く、前回の回で失敗した Issue は「失敗」"
+  assert_eq "auth" "$(printf '%s' "$out" | jq -r '.repos[0].items[] | select(.issue == 3) | .failure.reason')" \
+    "失敗の理由 (ログイン切れ) を持ってくる"
+  assert_eq "queued" "$(stage 4)" "何も起きていない Issue は「順番待ち」"
+  assert_eq "reviewing" "$(stage 5)" "review-pending の PR は「自動レビュー待ち」"
+  assert_eq "5" "$(printf '%s' "$out" | jq '.repos[0].items | length')" \
+    "エージェント以外のブランチの PR は数えない"
+  assert_eq "1" "$(printf '%s' "$out" | jq '.repos[0].merged | length')" "マージは直近7日だけ"
+  assert_eq "1" "$(printf '%s' "$out" | jq '.repos[0].ideas')" "automation 済みの idea は idea に数えない"
+  assert_eq "true" "$(printf '%s' "$out" | jq '.nightly.running')" "ロックの pid が生きていれば実行中"
+  assert_eq '["o/r"]' "$(printf '%s' "$out" | jq -c '.nightly.active_repos')" "実行中のリポジトリが分かる"
+
+  kill "$lock_pid" 2>/dev/null; wait "$lock_pid" 2>/dev/null
+  out=$(PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-progress-data.sh" 2>/dev/null)
+  assert_eq "false" "$(printf '%s' "$out" | jq '.nightly.running')" "ロックの pid が死んでいれば実行中ではない"
+  assert_eq "queued" "$(stage 1)" "nightly が落ちたあとは「実装中」のまま残さない"
+
+  printf '[x] ❌ 直近3回連続失敗。手動確認まで停止します\nFINAL_STATUS=failed\n' \
+    > "$t/h/nightly/logs/run-20261230_040000.log"
+  out=$(PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-progress-data.sh" 2>/dev/null)
+  assert_eq "true" "$(printf '%s' "$out" | jq '.nightly.last_run.halted')" "3回連続失敗の停止を拾う"
+  printf '[x] ❌ claude のログインが切れています\nFINAL_STATUS=auth_failed\n' \
+    > "$t/h/nightly/logs/run-20261230_050000.log"
+  out=$(PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-progress-data.sh" 2>/dev/null)
+  assert_eq "true" "$(printf '%s' "$out" | jq '.nightly.last_run.auth_failed')" "ログイン切れの中止を拾う"
+
+  printf '#!/bin/bash\necho "HTTP 502" >&2; exit 1\n' > "$t/bin/gh"
+  out=$(PATH="$t/bin:$PATH" CLAUDE_HARNESS_DIR="$t/h" "$ROOT/bin/harness-progress-data.sh" 2>/dev/null)
+  assert_nonempty "$(printf '%s' "$out" | jq -r '.repos[0].error // empty')" \
+    "GitHub に届かないときは空ではなくエラーとして出す (「何もない」と見分ける)"
+  unset -f stage
   rm -rf "$t"
 fi
 
