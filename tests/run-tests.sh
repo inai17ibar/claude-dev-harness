@@ -364,6 +364,26 @@ if should_run "device-check"; then
     || ng "device-check: 実機確認待ちは Draft + ラベルで作り、Ready にもマージにも進めない"
 fi
 
+group "spawn-agents — レビュー出力から指摘件数を読む"
+# 1行目に前置きを書いてから見出しを出すことがある (2026-12-30 stune PR #95)
+if should_run "review-findings"; then
+  # shellcheck disable=SC1090
+  . /dev/stdin <<< "$(sed -n '/^review_findings/,/^}/p' "$ROOT/bin/spawn-agents.sh")"
+  rf=$(mktemp)
+  findings_of() { printf '%b' "$1" > "$rf"; review_findings "$rf"; }
+  assert_eq "0" "$(findings_of 'REVIEW: 指摘なし\n')" "1行目の指摘なし"
+  assert_eq "2" "$(findings_of 'REVIEW: 要確認 2件\n\n- a\n- b\n')" "1行目の要確認 N件"
+  assert_eq "3" "$(findings_of 'コードを読みました。気になった点を挙げます。\n\nREVIEW: 要確認 3件\n- a\n')" "前置きの後ろにある見出しを読む"
+  assert_eq "1" "$(findings_of '**REVIEW: 要確認 1件**\n')" "太字で囲まれていても読む"
+  assert_eq "0" "$(findings_of '> `REVIEW：指摘なし`\n')" "引用・コード記号・全角コロンでも読む"
+  assert_eq "12" "$(findings_of 'REVIEW: 要確認 12件\n')" "2桁の件数"
+  assert_eq "?" "$(findings_of '指摘なしとは言えませんが、気になる点があります。\n- a\n')" "見出しの無い行の「指摘なし」で 0 件にしない"
+  assert_eq "?" "$(findings_of 'REVIEW: 要確認\n- a\n')" "件数が無ければ ?"
+  assert_eq "?" "$(findings_of '')" "空なら ?"
+  assert_eq "2" "$(findings_of 'REVIEW: 要確認 2件\n本文に REVIEW: 指摘なし と書いても最初の見出しを使う\n')" "最初の見出しを使う"
+  rm -f "$rf"
+fi
+
 # ---- worktree-clean のブランチ抽出 ---------------------------------------
 group "worktree-clean — git branch --merged の行頭マーカー"
 # "+ " は他の worktree でチェックアウト中の印。剥がし忘れると
