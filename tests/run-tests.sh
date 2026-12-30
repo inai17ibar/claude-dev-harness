@@ -838,6 +838,7 @@ case "$*" in
     jq -n -c --arg b "$b" --arg q "$(tr '\n' ' ' < "$q")" '($q | split(" ") | map(select(length > 0) | tonumber)) as $qn
       | [range(11; 17) | . as $n | {number: $n, title: "idea \($n)", body: $b,
           labels: ([{name: "idea"}] + (if ($qn | index($n)) then [{name: "automation"}] else [] end))}]' ;;
+  *"pr list"*"--state open"*) cat "$STUB_DIR/openprs" 2>/dev/null || echo '[]' ;;
   *"pr list"*) echo '[]' ;;
   *"issue edit"*"--add-label"*) echo "$3" >> "$q" ;;
   *"issue comment"*) exit 0 ;;
@@ -882,6 +883,21 @@ CFG
   assert_eq "spawn-agents --pr -j 2 --model claude-opus-5 7" "$(cat "$t/spawn.log" 2>/dev/null)" \
     "nightly-loop: 既定の設定では従来と同じ1周だけ"
   if [ -f "$t/claude.n" ]; then ng "nightly-loop: 既定では使用量を問い合わせない"; else ok "nightly-loop: 既定では使用量を問い合わせない"; fi
+
+  # PR 待ちの Issue は1回あたりの上限に数えない。数えると、確認待ちの PR が
+  # 先頭を埋めて、後ろの Issue がいつまでも始まらない (stune 2026-12-30)
+  rm -f "$t/spawn.log"
+  printf '21\n22\n23\n24\n25\n' > "$t/queued"
+  echo '[{"headRefName":"agent/issue-21-a"},{"headRefName":"agent/issue-22-b"},{"headRefName":"feature/x"}]' > "$t/openprs"
+  out=$(STUB_DIR="$t" HOME="$t/home" CLAUDE_HARNESS_DIR="$t/h" \
+    PATH="$t/bin:$PATH" bash "$ROOT/nightly/nightly-run.sh" 2>&1)
+  assert_eq "spawn-agents --pr -j 2 --model claude-opus-5 21 22 23 24" "$(cat "$t/spawn.log" 2>/dev/null)" \
+    "nightly-loop: PR 待ちの Issue は様子見に渡しつつ、上限 2 件はこれから実装するものに使う"
+  case "$out" in
+    *"未着手): 2  (PR 待ち: 2)"*) ok "nightly-loop: PR 待ちの件数をログに分けて出す" ;;
+    *) ng "nightly-loop: PR 待ちの件数をログに分けて出す"$'\n'"$(printf '%s' "$out" | grep -A6 'Open Issue' | head -8)" ;;
+  esac
+  rm -f "$t/openprs"
 
   # 3回連続失敗で止める仕組みに、ログイン切れの中止を数えない。
   # 数えると、ログインし直しても止まったままになる (2026-12-30 06:03)

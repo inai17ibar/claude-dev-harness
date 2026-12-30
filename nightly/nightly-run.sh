@@ -367,23 +367,35 @@ auto_pick() {
 }
 
 # fetch_queue <repo> — automation の付いた Open Issue のうち、この起動でまだ渡していないものを
-#   MAX_ISSUES_PER_REPO 件まで JSON で返す。渡したものは PR が立っても automation が
-#   付いたままなので、多めに取ってから外す (先頭 N 件だけ取ると、渡し済みで埋まる)
+#   JSON で返す。渡したものは PR が立っても automation が付いたままなので、多めに取って
+#   から外す (先頭 N 件だけ取ると、渡し済みで埋まる)。
+#
+#   エージェントの PR が開いている Issue には "waiting": true を付けて全部返す。これらは
+#   spawn-agents が実装せずに PR の様子 (詰まっていないか) を見るだけなので安い。
+#   MAX_ISSUES_PER_REPO はそれ以外 (これから実装するもの) にだけ掛ける。PR 待ちも
+#   上限に数えると、確認待ちの PR が先頭を埋めて後ろの Issue が始まらない (stune 2026-12-30)
 fetch_queue() {
-  local repo="$1" handled
+  local repo="$1" handled waiting
   handled=$(printf '%s\n' $HANDLED | sed -n "s|^$repo#||p" | tr '\n' ' ')
+  # 取れなければ空 (= 従来どおり、全部をこれから実装するものとして数える)
+  waiting=$(gh pr list --repo "$repo" --state open --limit 100 --json headRefName 2>/dev/null \
+    | jq -r '[.[] | (.headRefName // "") | capture("^agent/issue-(?<n>[0-9]+)-") | .n] | join(" ")' \
+      2>/dev/null) || waiting=""
   gh issue list --repo "$repo" --state open --label "$LABEL_FILTER" --limit 100 \
       --json number,title 2>/dev/null \
-    | jq -c --arg h "$handled" --argjson max "$MAX_ISSUES_PER_REPO" '
+    | jq -c --arg h "$handled" --arg w "$waiting" --argjson max "$MAX_ISSUES_PER_REPO" '
         ($h | split(" ") | map(select(length > 0) | tonumber)) as $hn
-        | [.[] | select(.number as $n | $hn | index($n) | not)] | .[:$max]' 2>/dev/null \
+        | ($w | split(" ") | map(select(length > 0) | tonumber)) as $wn
+        | [.[] | select(.number as $n | $hn | index($n) | not)
+               | . + {waiting: (.number as $n | $wn | index($n) != null)}]
+        | [.[] | select(.waiting)] + ([.[] | select(.waiting | not)] | .[:$max])' 2>/dev/null \
     || echo "[]"
 }
 
 # collect_round — 今回の周回で実装する Issue を TMP_PLAN に書き、件数を ROUND_TOTAL に入れる。
 # ログを出すので $(...) で呼ばない
 collect_round() {
-  local repo issues merged merged_list count nums total=0 num pr
+  local repo issues merged merged_list count listed waiting nums total=0 num pr
   : > "$TMP_PLAN"
   for repo in $REPO_LIST; do
     merged_list="[]"
@@ -410,19 +422,22 @@ collect_round() {
 $merged
 EOF
 
-    count=$(printf '%s' "$issues" | jq 'length' 2>/dev/null || echo 0)
+    # count はこれから実装するものだけ (PR 待ちは上限にも自動選択の空きにも数えない)
+    count=$(printf '%s' "$issues" | jq '[.[] | select(.waiting | not)] | length' 2>/dev/null || echo 0)
     if [ "$count" -lt "$MAX_ISSUES_PER_REPO" ]; then
       auto_pick "$repo" "$count"
       issues=$(fetch_queue "$repo" | jq -c --argjson m "$merged_list" '[.[] | select(.number as $n | $m | index($n) | not)]')
-      count=$(printf '%s' "$issues" | jq 'length' 2>/dev/null || echo 0)
+      count=$(printf '%s' "$issues" | jq '[.[] | select(.waiting | not)] | length' 2>/dev/null || echo 0)
     fi
-    log "    Open Issue数 (label=$LABEL_FILTER, 未着手): $count"
-    [ "$count" -gt 0 ] || continue
+    listed=$(printf '%s' "$issues" | jq 'length' 2>/dev/null || echo 0)
+    waiting=$((listed - count))
+    log "    Open Issue数 (label=$LABEL_FILTER, 未着手): $count  (PR 待ち: $waiting)"
+    [ "$listed" -gt 0 ] || continue
 
-    printf '%s' "$issues" | jq -r '.[] | "      #\(.number): \(.title)"'
+    printf '%s' "$issues" | jq -r '.[] | "      #\(.number): \(.title)\(if .waiting then "  (PR 待ち)" else "" end)"'
     nums=$(printf '%s' "$issues" | jq -r '[.[].number] | join(" ")')
     printf '%s\t%s\n' "$repo" "$nums" >> "$TMP_PLAN"
-    total=$((total + count))
+    total=$((total + listed))
   done
   ROUND_TOTAL=$total
 }
