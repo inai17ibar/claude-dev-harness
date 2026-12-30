@@ -41,6 +41,8 @@ import os
 import re
 import socketserver
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -78,6 +80,109 @@ def access_error(host_header, login):
             return None
         return "この端末のユーザー (%s) には開く権限がありません" % (login or "不明")
     return "想定外のホスト名です: %s" % (host or "(なし)")
+
+# ---- チャット欄 -------------------------------------------------------------
+# 会話から Issue の下書きを作るところまでが仕事。claude にはファイルを読む道具しか
+# 渡さない (--tools)。コードを変えるのは、Issue を経由した夜間ジョブのエージェントだけ。
+CLAUDE_BIN = os.environ.get("CHAT_CLAUDE", "claude")
+CHAT_MODEL = os.environ.get("CHAT_MODEL", "sonnet")
+CHAT_TIMEOUT = int(os.environ.get("CHAT_TIMEOUT", "240"))
+REPOS_DIR = Path(os.environ.get("CHAT_REPOS_DIR", str(Path.home() / "repos")))
+# 同時に何本も claude を走らせない (使用量を食い合わない)
+CHAT_SLOTS = threading.Semaphore(2)
+ISSUE_LABELS = {"idea", "automation"}
+DRAFT_RE = re.compile(r"```issue-draft[ \t]*\n(.*?)\n```", re.S)
+
+CHAT_SYSTEM = """あなたは Claude Dev Harness のダッシュボードにあるチャット欄です。
+ユーザーはリポジトリ {repo} について質問したり、実装してほしいことを相談したりします。
+
+- 作業ディレクトリはこのリポジトリの clone です。Read / Grep / Glob でコードを読めます。
+  ファイルの変更やコマンドの実行はできません。コードの変更は、ここで作った Issue を
+  夜間ジョブのエージェントが拾って行います。
+- 相談が実装につながるものなら、エージェントが本文だけを見て自律実装できる Issue の
+  下書きを作ってください。必要ならコードを読み、対象のファイル・やること・受け入れ条件・
+  確かめ方を具体的に書きます。決めないと書けない点があれば、下書きの前に短く質問します。
+- 下書きは返答の最後に、次の形式で 1 つだけ出します (本文は Markdown)。
+  ```issue-draft
+  {{"title": "日本語1行", "body": "..."}}
+  ```
+  会話の途中で直したくなったら、直した下書きをまた最後に出します。
+- 質問や進捗の確認だけなら下書きは出しません。下の一覧を見て答えてください。
+- 既に同じ内容の Issue があれば、その番号を伝えます。
+- 日本語で、短く答えます。
+
+{context}
+"""
+
+
+def gh_json(args, timeout=30):
+    try:
+        r = subprocess.run(["gh"] + args, capture_output=True, text=True, timeout=timeout)
+        return json.loads(r.stdout or "[]") if r.returncode == 0 else []
+    except Exception:
+        return []
+
+
+def repo_context(repo):
+    names = lambda x: ",".join(l["name"] for l in x.get("labels") or [])
+    issues = gh_json(["issue", "list", "-R", repo, "--state", "open", "--limit", "80",
+                      "--json", "number,title,labels"])
+    prs = gh_json(["pr", "list", "-R", repo, "--state", "open", "--limit", "30",
+                   "--json", "number,title,labels,isDraft,headRefName"])
+    lines = ["## 開いている Issue (%d 件)" % len(issues)]
+    lines += ["- #%d %s [%s]" % (i["number"], i["title"], names(i)) for i in issues]
+    lines += ["", "## 開いている PR (%d 件)" % len(prs)]
+    lines += ["- #%d %s [%s]%s (%s)" % (p["number"], p["title"], names(p),
+                                         " Draft" if p.get("isDraft") else "",
+                                         p.get("headRefName", "")) for p in prs]
+    return "\n".join(lines)
+
+
+def run_chat(repo, messages):
+    transcript = "\n\n".join(
+        ("ユーザー" if m["role"] == "user" else "あなた") + ": " + m["text"] for m in messages)
+    prompt = ("これまでの会話です。最後のユーザーの発言に答えてください。\n\n"
+              + transcript)
+    system = CHAT_SYSTEM.format(repo=repo, context=repo_context(repo))
+    clone = REPOS_DIR / repo.split("/")[1]
+    with tempfile.TemporaryDirectory() as empty:
+        cwd = str(clone) if (clone / ".git").is_dir() else empty
+        r = subprocess.run(
+            [CLAUDE_BIN, "-p", "--model", CHAT_MODEL, "--tools", "Read,Grep,Glob",
+             "--strict-mcp-config", "--no-session-persistence", "--output-format", "json",
+             "--append-system-prompt", system],
+            input=prompt, capture_output=True, text=True, timeout=CHAT_TIMEOUT, cwd=cwd)
+    raw = (r.stdout or "") + (r.stderr or "")
+    if re.search(r"Failed to authenticate|OAuth session expired|OAuth token has expired|Please run /login", raw):
+        raise RuntimeError("claude のログインが切れています (Mac mini で claude を起動して /login)")
+    if re.search(r"usage limit reached|hit your limit", raw):
+        raise RuntimeError("claude の使用量の上限に達しています")
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        raise RuntimeError((raw or "claude が何も返しませんでした").strip()[-300:])
+    if out.get("is_error"):
+        raise RuntimeError(str(out.get("result") or "claude がエラーを返しました")[-300:])
+    text = out.get("result") or ""
+    draft = None
+    m = None
+    for m in DRAFT_RE.finditer(text):
+        pass
+    if m:
+        try:
+            d = json.loads(m.group(1))
+            if isinstance(d, dict) and isinstance(d.get("title"), str) and isinstance(d.get("body"), str):
+                draft = {"title": d["title"].strip(), "body": d["body"].strip()}
+                text = (text[:m.start()] + text[m.end():]).strip()
+        except ValueError:
+            pass
+    return {"reply": text, "draft": draft, "cost": out.get("total_cost_usd")}
+
+
+def valid_repo(repo):
+    return isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo) \
+        and repo in ALLOWED_REPOS
+
 
 # 画面から実行してよい操作だけを並べる。ここに無いものは弾く。
 # gh に渡す引数はこの表から組み立て、リクエストの文字列をそのまま
@@ -161,12 +266,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
         # レビュー画面はトークンを埋め込んで返す。localhost で開いている
         # 別ページから勝手に操作されないようにするため。
-        if parsed.path in ("/review", "/review.html"):
-            path = DASHBOARD_DIR / "review.html"
+        page = {"/review": "review.html", "/review.html": "review.html",
+                "/chat": "chat.html", "/chat.html": "chat.html"}.get(parsed.path)
+        if page:
+            path = DASHBOARD_DIR / page
             if not path.exists():
-                self.send_error(404, "review.html not found")
+                self.send_error(404, "%s not found" % page)
                 return
-            html = path.read_text(encoding="utf-8").replace("__UI_TOKEN__", TOKEN)
+            html = (path.read_text(encoding="utf-8")
+                    .replace("__UI_TOKEN__", TOKEN)
+                    .replace("__REPOS_JSON__", json.dumps(sorted(ALLOWED_REPOS))))
             body = html.encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -183,7 +292,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def do_POST(self):
         if self._denied():
             return
-        if urlparse(self.path).path != "/api/action":
+        post_path = urlparse(self.path).path
+        if post_path not in ("/api/action", "/api/chat"):
             self.send_error(404)
             return
 
@@ -198,9 +308,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._json(400, {"error": "リクエストを読めませんでした"})
             return
 
+        if not isinstance(req, dict):
+            self._json(400, {"error": "リクエストを読めませんでした"})
+            return
         action = req.get("action", "")
         repo = req.get("repo", "")
         number = req.get("number")
+
+        if post_path == "/api/chat":
+            self._chat(repo, req.get("messages"))
+            return
+        if action == "create_issue":
+            self._create_issue(repo, req.get("title"), req.get("body"), req.get("label"))
+            return
 
         if action not in ACTIONS:
             self._json(400, {"error": "不明な操作: %s" % action})
@@ -230,6 +350,62 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                              "error": (r.stderr or r.stdout or "失敗").strip()[-400:]})
 
 
+    def _chat(self, repo, messages):
+        if not valid_repo(repo):
+            self._json(403, {"error": "対象外のリポジトリ: %s" % repo})
+            return
+        ok = (isinstance(messages, list) and 0 < len(messages) <= 40
+              and all(isinstance(m, dict) and m.get("role") in ("user", "assistant")
+                      and isinstance(m.get("text"), str) for m in messages)
+              and messages[-1]["role"] == "user"
+              and sum(len(m["text"]) for m in messages) <= 40000)
+        if not ok:
+            self._json(400, {"error": "会話が長すぎるか、形式が不正です。新しく始めてください"})
+            return
+        if not CHAT_SLOTS.acquire(blocking=False):
+            self._json(429, {"error": "ほかの相談に答えている最中です。少し待ってから送ってください"})
+            return
+        try:
+            self._json(200, run_chat(repo, messages))
+        except subprocess.TimeoutExpired:
+            self._json(504, {"error": "claude の返事が時間内に来ませんでした"})
+        except Exception as e:
+            self._json(502, {"error": str(e)})
+        finally:
+            CHAT_SLOTS.release()
+
+    def _create_issue(self, repo, title, body, label):
+        if not valid_repo(repo):
+            self._json(403, {"error": "対象外のリポジトリ: %s" % repo})
+            return
+        if not isinstance(title, str) or not title.strip() or len(title) > 200 or "\n" in title:
+            self._json(400, {"error": "タイトルは1行・200文字までです"})
+            return
+        if not isinstance(body, str) or len(body) > 30000:
+            self._json(400, {"error": "本文が長すぎます"})
+            return
+        if label not in ISSUE_LABELS:
+            self._json(400, {"error": "ラベルは idea か automation です"})
+            return
+        if label == "idea":  # まだ無いリポジトリでも作れるように (あれば何もしない)
+            subprocess.run(["gh", "label", "create", "idea", "-R", repo, "--color", "FBCA04",
+                            "--description", "思いつき置き場"], capture_output=True, timeout=30)
+        body = body.rstrip() + "\n\n---\n（ダッシュボードのチャットから作成）\n"
+        try:
+            # --title=値 の形で渡す。"-" で始まるタイトルをオプションと取り違えさせない
+            r = subprocess.run(["gh", "issue", "create", "-R", repo, "--title=" + title.strip(),
+                                "--label=" + label, "--body-file", "-"],
+                               input=body, capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            self._json(504, {"error": "gh がタイムアウトしました"})
+            return
+        if r.returncode == 0:
+            self._json(200, {"ok": True, "url": (r.stdout or "").strip().splitlines()[-1:][0]
+                             if (r.stdout or "").strip() else ""})
+        else:
+            self._json(500, {"ok": False, "error": (r.stderr or r.stdout or "失敗").strip()[-400:]})
+
+
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     # /api/review は GitHub への問い合わせで数十秒かかることがある。
     # 1本ずつ捌くと、その間スマホから開いた画面が固まる。
@@ -243,6 +419,7 @@ with Server(("127.0.0.1", PORT), Handler) as httpd:
     print("   メトリクス : http://localhost:%d/" % PORT)
     print("   レビュー   : http://localhost:%d/review" % PORT)
     print("   進捗       : http://localhost:%d/progress" % PORT)
+    print("   相談       : http://localhost:%d/chat" % PORT)
     for h in sorted(REMOTE_HOSTS):
         print("   Tailscale  : https://%s/ (許可: %s)" % (h, " ".join(sorted(ALLOWED_LOGINS)) or "なし"))
     print("   停止: Ctrl+C", flush=True)
@@ -258,6 +435,16 @@ cp "$HARNESS_ROOT/web/review.html" "$DASHBOARD_DIR/review.html" \
   || harness_die "$HARNESS_ROOT/web/review.html が見つかりません"
 cp "$HARNESS_ROOT/web/progress.html" "$DASHBOARD_DIR/progress.html" \
   || harness_die "$HARNESS_ROOT/web/progress.html が見つかりません"
+cp "$HARNESS_ROOT/web/chat.html" "$DASHBOARD_DIR/chat.html" \
+  || harness_die "$HARNESS_ROOT/web/chat.html が見つかりません"
+
+# チャット欄が読む clone は nightly と同じ場所 (config.sh の REPOS_DIR)
+CHAT_REPOS_DIR=$(
+  REPOS_DIR=""
+  # shellcheck source=/dev/null
+  [ -f "$HARNESS_DIR/nightly/config.sh" ] && . "$HARNESS_DIR/nightly/config.sh" >/dev/null 2>&1
+  printf '%s' "${REPOS_DIR:-$HOME/repos}"
+)
 
 COLLECT_SCRIPT="$(command -v harness-collect-metrics || echo "$HARNESS_ROOT/bin/harness-collect-metrics.sh")"
 REVIEW_SCRIPT="$HARNESS_ROOT/bin/harness-review-data.sh"
@@ -306,6 +493,8 @@ DASHBOARD_DIR="$DASHBOARD_DIR" \
 COLLECT_SCRIPT="$COLLECT_SCRIPT" \
 REVIEW_SCRIPT="$REVIEW_SCRIPT" \
 PROGRESS_SCRIPT="$PROGRESS_SCRIPT" \
+CHAT_REPOS_DIR="$CHAT_REPOS_DIR" \
+CHAT_MODEL="${HARNESS_CHAT_MODEL:-sonnet}" \
 UI_TOKEN="$UI_TOKEN" \
 ALLOWED_REPOS="$ALLOWED_REPOS" \
 REMOTE_HOSTS="$REMOTE_HOSTS" \
