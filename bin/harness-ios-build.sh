@@ -69,11 +69,8 @@ done
 [ -f "$HARNESS_ASC_KEY_PATH" ] || harness_die "API キーがありません: $HARNESS_ASC_KEY_PATH"
 
 # ログインしていなくても署名できるよう、専用のキーチェーンを開いて検索対象に入れる
-if [ -n "${HARNESS_KEYCHAIN:-}" ]; then
-  [ -f "$HARNESS_KEYCHAIN" ] || harness_die "キーチェーンがありません: $HARNESS_KEYCHAIN"
-  security unlock-keychain -p "${HARNESS_KEYCHAIN_PASSWORD:-}" "$HARNESS_KEYCHAIN" \
-    || harness_die "キーチェーンを開けません: $HARNESS_KEYCHAIN"
-  security set-keychain-settings -lut 7200 "$HARNESS_KEYCHAIN"
+keychain_in_search_list() {
+  local current
   current=$(security list-keychains -d user | tr -d '"' | xargs)
   case " $current " in
     *" $HARNESS_KEYCHAIN "*) ;;
@@ -81,6 +78,32 @@ if [ -n "${HARNESS_KEYCHAIN:-}" ]; then
       # shellcheck disable=SC2086  # キーチェーンのパスは空白を含まない前提で並べ直す
       security list-keychains -d user -s "$HARNESS_KEYCHAIN" $current ;;
   esac
+}
+
+orig_default=""
+restore_default_keychain() {
+  [ -n "$orig_default" ] || return 0
+  security default-keychain -d user -s "$orig_default"
+  orig_default=""
+  # 既定を戻すと検索対象から外れることがあるので、入れ直す
+  keychain_in_search_list
+}
+
+if [ -n "${HARNESS_KEYCHAIN:-}" ]; then
+  [ -f "$HARNESS_KEYCHAIN" ] || harness_die "キーチェーンがありません: $HARNESS_KEYCHAIN"
+  security unlock-keychain -p "${HARNESS_KEYCHAIN_PASSWORD:-}" "$HARNESS_KEYCHAIN" \
+    || harness_die "キーチェーンを開けません: $HARNESS_KEYCHAIN"
+  security set-keychain-settings -lut 7200 "$HARNESS_KEYCHAIN"
+  keychain_in_search_list
+  # 開発用の証明書がまだ無いと、Xcode が新しく作って秘密鍵を「既定の」キーチェーンに
+  # 保存しようとする。SSH からはログインキーチェーンが開いていないので失敗し、
+  # 鍵の無い証明書だけが Apple 側に残ってしまう。初回だけ既定をこちらに切り替える
+  if ! security find-identity -v -p codesigning "$HARNESS_KEYCHAIN" | grep -q 'Apple Development'; then
+    orig_default=$(security default-keychain -d user | tr -d ' "')
+    harness_log "🔑 開発用の証明書を $HARNESS_KEYCHAIN に作ります (既定のキーチェーンを一時的に切り替え)"
+    security default-keychain -d user -s "$HARNESS_KEYCHAIN"
+    trap restore_default_keychain EXIT
+  fi
 fi
 
 auth=(-allowProvisioningUpdates
@@ -97,6 +120,8 @@ xcodebuild "$container" "$path" -scheme "$scheme" -configuration "$configuration
   -destination "generic/platform=iOS" -archivePath "$archive" \
   DEVELOPMENT_TEAM="$HARNESS_APPLE_TEAM_ID" CODE_SIGN_STYLE=Automatic \
   "${auth[@]}" archive || harness_die "archive に失敗しました"
+# 証明書は archive の時点でできているので、既定のキーチェーンはすぐ戻す
+restore_default_keychain
 
 cat > "$out/ExportOptions.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>

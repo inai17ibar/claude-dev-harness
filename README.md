@@ -485,7 +485,17 @@ harness-preview stop 9001                  # 止めて片付ける
   - `HARNESS_ASC_KEY_PATH`: API キー（`.p8`）のパス。`chmod 600` で置きます。
   - `HARNESS_ASC_KEY_ID`: キー ID。
   - `HARNESS_ASC_ISSUER_ID`: Issuer ID。
-  - 必要なら `HARNESS_KEYCHAIN` と `HARNESS_KEYCHAIN_PASSWORD`: 画面にログインしていなくても署名できるよう、専用のキーチェーンを開いて使います。
+  - `HARNESS_KEYCHAIN` と `HARNESS_KEYCHAIN_PASSWORD`: 署名用の専用キーチェーン。SSH や launchd から動かすときは、ログインキーチェーンが開いていないので必須です。
+- **専用キーチェーンの作り方:** パスワードは画面に出さず、env.sh にだけ書きます。
+  ```bash
+  kc="$HOME/Library/Keychains/harness.keychain-db"; pw=$(openssl rand -hex 24)
+  security create-keychain -p "$pw" "$kc"
+  printf 'export HARNESS_KEYCHAIN="%s"\nexport HARNESS_KEYCHAIN_PASSWORD=%s\n' "$kc" "$pw" >> ~/.claude-harness/env.sh
+  unset pw
+  ```
+  - 開発用の証明書がまだ無いときは、`harness-ios-build` が archive の間だけ既定のキーチェーンをこれに切り替えます。Xcode が新しい証明書の秘密鍵を既定のキーチェーンに保存するためです。
+- **「Revoke certificate … private key is not installed」と出たら:** 前に鍵を保存できずに失敗して、鍵の無い証明書が Apple 側に残っています。developer.apple.com の Certificates で、その Mac 用の Apple Development 証明書を取り消してから、もう一度ビルドしてください。
+- **「PLA Update available」と出たら:** Apple Developer の規約が更新されています。Account Holder が developer.apple.com/account で同意してください。
 
 ## idea → automation の受け渡し
 
