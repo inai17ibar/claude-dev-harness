@@ -68,7 +68,7 @@ pick_bin_dir() {
   run mkdir -p "$BIN_DIR"
 }
 
-CLI_NAMES="spawn-agents ccx-run worktree-clean harness-collect-metrics harness-dashboard harness-repo harness-preview"
+CLI_NAMES="spawn-agents ccx-run worktree-clean harness-collect-metrics harness-dashboard harness-repo harness-preview harness-ios-build"
 
 # ---- アンインストール ---------------------------------------------------
 if $UNINSTALL; then

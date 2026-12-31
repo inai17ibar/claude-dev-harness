@@ -1356,6 +1356,8 @@ APP
 case "\$*" in
   "pr view 7 "*) echo '{"number":7,"title":"PR の題","headRefName":"feature","isCrossRepository":false,"state":"OPEN"}' ;;
   "pr view 8 "*) echo '{"number":8,"title":"フォーク","headRefName":"x","isCrossRepository":true,"state":"OPEN"}' ;;
+  "repo view o/r "*) cat "$t/private" 2>/dev/null || echo true ;;
+  "pr comment 7 -R o/r "*) { echo "--- comment"; cat; } >> "$t/comments" ;;
   *) echo '[]' ;;
 esac
 EOF
@@ -1401,10 +1403,13 @@ EOF
   assert_eq "serve --bg --https=$base http://127.0.0.1:$((base + 10000))" "$(cat "$t/ts.log")" \
     "tailscale serve は自分の枠の番号だけを開く"
 
-  pv start o/r --pr 7 >/dev/null
+  pv start o/r --pr 7 --comment >/dev/null
   assert_eq "running" "$(wait_state running failed)" "PR を指定するとその PR を作り直す (枠が 1 つなら前のを止める)"
   assert_eq "1" "$(curl -s "$proxy" | grep -c 'PR の画面')" "PR の head (pull/N/head) をビルドする"
   assert_eq "PR #7" "$(pv list o/r | jq -r '.slots[0].target.label')" "どの PR かが分かる"
+  assert_eq "1" "$(grep -c "https://mini.example.ts.net:$base/" "$t/comments" 2>/dev/null)" \
+    "--comment なら、用意できたら PR に URL をコメントする (private のリポジトリ)"
+  assert_eq "false" "$(pv start o/r --ref main --comment | jq -r '.ok')" "--comment は PR のときだけ"
 
   pv stop "$base" >/dev/null
   assert_eq "stopped" "$(pv list o/r | jq -r '.slots[0].state')" "止められる"
@@ -1428,10 +1433,37 @@ EOF
     "$(curl -s -o /dev/null -w '%{content_type}' "${proxy}files/0/app-debug.apk")" "APK は Android がインストールできる形で渡す"
   pv stop "$base" >/dev/null
 
-  printf '%s\n' '{"kind":"web","build":["exit 3"],"start":"true"}' > "$t/h/previews/recipes/r.json"
+  # iOS: .ipa を配り、iPhone からそのまま入れられるようにする (itms-services の manifest)
+  cat > "$t/mkipa.py" << 'MKIPA'
+import plistlib, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("Payload/T.app/Info.plist", plistlib.dumps(
+        {"CFBundleIdentifier": "com.example.t", "CFBundleShortVersionString": "1.2",
+         "CFBundleDisplayName": "テスト"}, fmt=plistlib.FMT_BINARY))
+MKIPA
+  printf '{"kind":"file","build":["mkdir -p out && python3 %s out/T.ipa"],"files":["out/*.ipa"]}\n' "$t/mkipa.py" \
+    > "$t/h/previews/recipes/r.json"
   pv start o/r >/dev/null
+  assert_eq "running" "$(wait_state running failed)" ".ipa を配るレシピも動く"
+  ts_get() { curl -s -H "Host: mini.example.ts.net:$base" -H 'Tailscale-User-Login: me@example.com' "$proxy$1"; }
+  assert_eq "1" "$(ts_get "" | grep -c "itms-services://?action=download-manifest&amp;url=https%3A%2F%2Fmini.example.ts.net%3A$base%2Fmanifest%2F0.plist")" \
+    "一覧のページに、iPhone にインストールするリンクを出す"
+  man=$(ts_get manifest/0.plist)
+  assert_eq "com.example.t 1.2 テスト https://mini.example.ts.net:$base/files/0/T.ipa" \
+    "$(printf '%s' "$man" | python3 -c 'import plistlib,sys; i=plistlib.loads(sys.stdin.buffer.read())["items"][0]; m=i["metadata"]; print(m["bundle-identifier"], m["bundle-version"], m["title"], i["assets"][0]["url"])')" \
+    "manifest は .ipa の Info.plist から作り、.ipa を絶対 URL で指す"
+  pv stop "$base" >/dev/null
+
+  printf '%s\n' '{"kind":"web","build":["exit 3"],"start":"true"}' > "$t/h/previews/recipes/r.json"
+  echo false > "$t/private"
+  : > "$t/comments"
+  pv start o/r --pr 7 --comment >/dev/null
   assert_eq "failed" "$(wait_state failed running)" "ビルドが失敗したら「失敗」"
   assert_eq "1" "$(pv list o/r | jq -r '.slots[0].error' | grep -c '終了コード 3')" "失敗の理由を残す"
+  for _ in $(seq 1 20); do grep -q 'comment' "$t/comments" && break; sleep 0.3; done
+  assert_eq "1 0" "$(grep -c 'プレビューのビルドに失敗' "$t/comments") $(grep -c 'ts.net' "$t/comments")" \
+    "失敗も PR にコメントする。公開リポジトリには Tailscale の URL を書かない"
+  rm -f "$t/private"
   rm -f "$t/h/previews/recipes/r.json"
   git -C "$t/src" rm -q .harness/preview.json && git -C "$t/src" -c user.email=a@b -c user.name=t commit -qm norecipe
   git -C "$t/src" push -q "$t/origin.git" main
@@ -1464,7 +1496,28 @@ EOF
   kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
 
   pv stop "$base" >/dev/null 2>&1
-  unset -f pv wait_state post via
+  unset -f pv wait_state post via ts_get
+
+  # nightly (spawn-agents) は PR を作ったら、レシピのあるリポジトリだけプレビューを始める
+  cat > "$t/fakepv" << EOF
+#!/bin/bash
+case "\$1" in
+  list) echo '{"slots":[{"repo":"o/other"}],"enabled":["o/r"]}' ;;
+  start) echo "\$*" >> "$t/pv.calls"; echo '{"ok":true}' ;;
+esac
+EOF
+  chmod +x "$t/fakepv"
+  (  # harness_log などを差し替えるので、ほかのグループに残さない
+    # shellcheck disable=SC1090
+    . /dev/stdin <<< "$(sed -n '/^auto_preview()/,/^}/p' "$ROOT/bin/spawn-agents.sh")"
+    harness_log() { :; }
+    emit() { :; }
+    HARNESS_PREVIEW_CMD="$t/fakepv" REPO_SLUG=o/r auto_preview 3 12
+    HARNESS_PREVIEW_CMD="$t/fakepv" REPO_SLUG=o/other auto_preview 4 13
+    HARNESS_AUTO_PREVIEW=false HARNESS_PREVIEW_CMD="$t/fakepv" REPO_SLUG=o/r auto_preview 5 14
+  )
+  assert_eq "start o/r --pr 12 --comment" "$(cat "$t/pv.calls" 2>/dev/null)" \
+    "PR を作ったらプレビューを始める (レシピの無いリポジトリ・止めたときは何もしない)"
   rm -rf "$t"
 fi
 
