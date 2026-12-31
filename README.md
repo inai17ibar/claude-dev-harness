@@ -418,6 +418,7 @@ Safari（Tailscale アプリを入れた状態）で開けます。iPhone では
 
 ```bash
 harness-preview start owner/repo --pr 12   # PR をビルドして公開 (--ref BRANCH、省略で既定ブランチ)
+harness-preview start owner/repo --pr 12 --comment   # 用意できたら (失敗したら) PR にコメント
 harness-preview list                       # 枠ごとの状態と URL (JSON)
 harness-preview stop 9001                  # 止めて片付ける
 ```
@@ -440,6 +441,11 @@ harness-preview stop 9001                  # 止めて片付ける
  "files": ["app/build/outputs/apk/debug/*.apk"]}
 ```
 
+- **nightly の PR は自動で:** レシピのあるリポジトリでは、spawn-agents が PR を作った直後にプレビューを始め、用意できたら URL を PR にコメントします（`--comment`）。
+  - 止めたいときは `HARNESS_AUTO_PREVIEW=false`（`env.sh`）。
+  - 公開リポジトリの PR には URL を書かず、「ダッシュボードの進捗画面から開けます」とだけ書きます。Tailscale のマシン名を出さないためです。
+  - 失敗したときもコメントします。ログは PR に貼らず、進捗画面で見ます（秘密が混じることがあるため）。
+- **ビルドは 1 つずつ:** 同時にビルドするのは 1 つだけで、残りは前のビルドが終わるのを待ちます。Mac mini では nightly のエージェントも動いているためです。
 - **枠:** 同時に開けるのは 3 つまでです（`HARNESS_PREVIEW_PORTS`、既定 `9001 9002 9003`）。
   - 埋まっているときに新しく始めると、いちばん古いものを止めます。
   - 同じ PR をもう一度押すと、作り直します。
@@ -460,6 +466,26 @@ harness-preview stop 9001                  # 止めて片付ける
   - よそのサイトから来た `Origin` は書き換えず、そのまま渡します。
 - **使えない機能:** WebSocket（開発サーバーのホットリロードなど）は中継できません。
   `next dev` ではなく、ビルドしてから `next start` する形で書いてください。
+
+#### iOS のプレビュー（iPhone に直接インストール）
+
+`file` のレシピで `.ipa` を配ると、一覧のページに「iPhone にインストール」のボタンが出ます。iPhone の Safari で URL を開いて押すと、そのままホーム画面にアプリが入ります（`itms-services` の manifest を、プレビューの URL から配ります）。
+
+```jsonc
+{"kind": "file",
+ "setup": ["xcodegen generate"],
+ "build": ["harness-ios-build --project App.xcodeproj --scheme App --out build/harness"],
+ "files": ["build/harness/export/*.ipa"]}
+```
+
+- **署名:** `harness-ios-build` が開発用の署名（`--method debugging`）でビルドします。入るのは、Apple Developer に登録済みの端末だけです。
+- **証明書とプロファイル:** App Store Connect の API キーで、Xcode の自動署名が取ってきます（`-allowProvisioningUpdates`）。Mac mini で Xcode にログインする必要はありません。
+- **一度だけの準備:** `~/.claude-harness/env.sh` に次を書きます。
+  - `HARNESS_APPLE_TEAM_ID`: Team ID。
+  - `HARNESS_ASC_KEY_PATH`: API キー（`.p8`）のパス。`chmod 600` で置きます。
+  - `HARNESS_ASC_KEY_ID`: キー ID。
+  - `HARNESS_ASC_ISSUER_ID`: Issuer ID。
+  - 必要なら `HARNESS_KEYCHAIN` と `HARNESS_KEYCHAIN_PASSWORD`: 画面にログインしていなくても署名できるよう、専用のキーチェーンを開いて使います。
 
 ## idea → automation の受け渡し
 

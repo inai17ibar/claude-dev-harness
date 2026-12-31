@@ -394,6 +394,7 @@ ${DEVICE_STEPS:-- Issue の「完了の判定」を実機で確かめる}"
   emit pr_created "issue=$issue" "url=${pr_url##*$'\n'}"
 
   pr_num=$(printf '%s' "$pr_url" | grep -oE '/pull/[0-9]+' | grep -oE '[0-9]+' | head -1)
+  [ -n "$pr_num" ] && auto_preview "$issue" "$pr_num"
   if ${DEVICE_HOLD:-false}; then
     harness_log "📱 Issue #${issue}: 実機での確認待ちとして Draft のまま残します"
     emit device_check "issue=$issue" "pr=${pr_num:-?}" "url=${pr_url##*$'\n'}"
@@ -456,6 +457,25 @@ ${DEVICE_STEPS:-- Issue の「完了の判定」を実機で確かめる}"
   else
     harness_log "⚠️  Issue #${issue}: マージ予約失敗: ${merge_out%%$'\n'*}"
   fi
+}
+
+# プレビューのレシピ (.harness/preview.json) があるリポジトリなら、作った PR を
+# Mac mini でビルドし、URL を PR にコメントする (harness-preview)。ビルドは裏で進むので
+# 待たない。止めたいときは HARNESS_AUTO_PREVIEW=false
+auto_preview() {
+  local issue=$1 pr=$2 preview="${HARNESS_PREVIEW_CMD:-$HARNESS_ROOT/bin/harness-preview.sh}"
+  [ "${HARNESS_AUTO_PREVIEW:-true}" = true ] || return 0
+  [ -x "$preview" ] || return 0
+  # enabled = レシピのあるリポジトリ (slots にも名前は出るので、そちらと取り違えない)
+  "$preview" list "$REPO_SLUG" 2>/dev/null \
+    | jq -e --arg r "$REPO_SLUG" '.enabled | index($r)' >/dev/null 2>&1 || return 0
+  if "$preview" start "$REPO_SLUG" --pr "$pr" --comment >/dev/null 2>&1; then
+    harness_log "🔍 Issue #${issue}: PR #${pr} のプレビューをビルドします (できたら PR にコメント)"
+    emit preview_started "issue=$issue" "pr=$pr"
+  else
+    harness_log "⚠️  Issue #${issue}: プレビューを始められませんでした"
+  fi
+  return 0
 }
 
 # エージェント本体。harness_run_with_timeout から呼べるよう関数に切り出す。

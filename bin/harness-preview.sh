@@ -2,7 +2,8 @@
 # harness-preview.sh — PR やブランチを Mac mini でビルドし、Tailscale の URL で見られるようにする。
 #
 # 使い方:
-#   harness-preview start owner/repo [--pr N | --ref BRANCH]   既定ブランチなら省略
+#   harness-preview start owner/repo [--pr N [--comment] | --ref BRANCH]   既定ブランチなら省略
+#                                      --comment: 用意できたら (失敗したら) PR にコメントする
 #   harness-preview stop PORT
 #   harness-preview list                                       JSON
 #
@@ -18,6 +19,11 @@
 #    "build": ["./gradlew assembleDebug"],
 #    "files": ["app/build/outputs/apk/debug/app-debug.apk"]}
 #
+#   iOS は file で .ipa を配る (ビルドは bin/harness-ios-build.sh)。.ipa があると、
+#   一覧のページに iPhone からそのままインストールするボタン (itms-services) が出る。
+#
+# ビルド (setup と build) は同時に 1 つずつ。nightly が PR を続けて作ると、
+# 残りは前のビルドが終わるのを待つ。
 # 1 つのプレビューが 1 つの枠 (HARNESS_PREVIEW_PORTS、既定 9001 9002 9003) を使う。
 #   https://<マシン>.ts.net:<枠>/  ← tailscale serve
 #     → 127.0.0.1:<枠+10000>       ← 持ち主の Tailscale ログインだけ通す中継
@@ -69,8 +75,8 @@ if [ "$1" != "list" ]; then
 fi
 
 PY=$(cat << 'PYEOF'
-import fcntl, glob as globmod, html, http.client, http.server, json, os, re, shutil, signal
-import socketserver, subprocess, sys, threading, time
+import fcntl, glob as globmod, html, http.client, http.server, json, os, plistlib, re, shutil, signal
+import socketserver, subprocess, sys, threading, time, zipfile
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, unquote
@@ -202,7 +208,7 @@ def cmd_stop(port):
 
 
 # ---- start ---------------------------------------------------------------
-def cmd_start(repo, pr, ref):
+def cmd_start(repo, pr, ref, comment=False):
     if not REPO_RE.fullmatch(repo) or repo.split("/")[1] in (".", ".."):
         die("owner/repo の形で指定してください")
     clone = REPOS_DIR / repo.split("/")[1]
@@ -246,7 +252,8 @@ def cmd_start(repo, pr, ref):
         d.mkdir(parents=True, exist_ok=True)
         (d / "build.log").write_text("", encoding="utf-8")
         meta = {"port": port, "repo": repo, "target": target, "state": "queued",
-                "created": now(), "url": None, "error": None, "pid": None}
+                "created": now(), "url": None, "error": None, "pid": None,
+                "comment": bool(comment and pr is not None)}
         write_meta(port, meta)
         with open(d / "build.log", "ab") as log:
             p = subprocess.Popen([SELF, "_supervise", str(port)], stdin=subprocess.DEVNULL,
@@ -379,13 +386,24 @@ def make_proxy(app_port, files, meta):
                 self.wfile.write(b"0\r\n\r\n")
             conn.close()
 
+        def _base(self):
+            return "https://%s" % self.headers.get("Host", "")
+
         def _files(self):
             path = unquote(self.path.split("?", 1)[0])
             if path in ("/", ""):
-                rows = "".join(
-                    '<li><a href="/files/%d/%s">%s</a> <small>%.1f MB</small></li>'
-                    % (i, quote(f.name), html.escape(f.name), f.stat().st_size / 1e6)
-                    for i, f in enumerate(files))
+                def row(i, f):
+                    li = '<li><a href="/files/%d/%s">%s</a> <small>%.1f MB</small>' \
+                         % (i, quote(f.name), html.escape(f.name), f.stat().st_size / 1e6)
+                    if f.suffix == ".ipa" and ios_info(f):
+                        man = quote("%s/manifest/%d.plist" % (self._base(), i), safe="")
+                        li += ('<br><a href="itms-services://?action=download-manifest&amp;url=%s" '
+                               'style="display:inline-block;margin:8px 0;padding:10px 16px;'
+                               'background:#0a84ff;color:#fff;border-radius:8px;text-decoration:none">'
+                               'iPhone にインストール</a><br><small style="color:#666">iPhone の Safari で開いてください。'
+                               'ホーム画面にアプリが現れます。開発用の署名なので、登録済みの端末にだけ入ります</small>') % man
+                    return li + "</li>"
+                rows = "".join(row(i, f) for i, f in enumerate(files))
                 page = ("<!DOCTYPE html><meta charset=utf-8><meta name=viewport "
                         "content='width=device-width,initial-scale=1'><title>%s</title>"
                         "<body style='font-family:-apple-system,sans-serif;padding:20px'>"
@@ -394,6 +412,23 @@ def make_proxy(app_port, files, meta):
                         % (html.escape(meta["repo"]), html.escape(meta["repo"]),
                            html.escape(meta["target"]["label"]), rows, html.escape(meta.get("sha", "")[:7])))
                 return self._plain_html(page)
+            m = re.fullmatch(r"/manifest/(\d+)\.plist", path)
+            if m and int(m.group(1)) < len(files) and ios_info(files[int(m.group(1))]):
+                i = int(m.group(1))
+                f, info = files[i], ios_info(files[i])
+                body = plistlib.dumps({"items": [{
+                    "assets": [{"kind": "software-package",
+                                "url": "%s/files/%d/%s" % (self._base(), i, quote(f.name))}],
+                    "metadata": {"bundle-identifier": info["bundle_id"],
+                                 "bundle-version": info["version"],
+                                 "kind": "software", "title": info["title"]}}]})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+                return
             m = re.fullmatch(r"/files/(\d+)/[^/]+", path)
             if not m or int(m.group(1)) >= len(files):
                 return self._plain(404, "ありません")
@@ -431,6 +466,50 @@ def make_proxy(app_port, files, meta):
             self.server_name, self.server_port = self.server_address[:2]
 
     return Server, Proxy
+
+
+_IOS = {}
+
+
+def ios_info(f):
+    """.ipa の中の Info.plist から、インストールの manifest に書く値を読む。"""
+    if f.suffix != ".ipa":
+        return None
+    if f not in _IOS:
+        info = None
+        try:
+            with zipfile.ZipFile(f) as z:
+                names = [n for n in z.namelist()
+                         if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+                if names:
+                    d = plistlib.loads(z.read(names[0]))
+                    info = {"bundle_id": d.get("CFBundleIdentifier", ""),
+                            "version": str(d.get("CFBundleShortVersionString") or d.get("CFBundleVersion") or "1"),
+                            "title": d.get("CFBundleDisplayName") or d.get("CFBundleName") or f.stem}
+                    if not info["bundle_id"]:
+                        info = None
+        except (OSError, zipfile.BadZipFile, ValueError, plistlib.InvalidFileException):
+            info = None
+        _IOS[f] = info
+    return _IOS[f]
+
+
+def pr_comment(meta, text):
+    """--comment で始めたプレビューの結果を PR に書く。公開リポジトリには URL を書かない
+    (Tailscale のマシン名が分かる)。"""
+    if not meta.get("comment") or not meta["target"].get("pr"):
+        return
+    try:
+        r = subprocess.run(["gh", "repo", "view", meta["repo"], "--json", "isPrivate",
+                            "--jq", ".isPrivate"], capture_output=True, text=True, timeout=30)
+        private = r.stdout.strip() == "true"
+        if not private:
+            text = re.sub(r"https://\S+", "（ダッシュボードの進捗画面から開けます）", text)
+        subprocess.run(["gh", "pr", "comment", str(meta["target"]["pr"]), "-R", meta["repo"],
+                        "--body-file", "-"], input=text + "\n\n🤖 Claude Dev Harness のプレビュー",
+                       capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        say("PR にコメントできませんでした")
 
 
 def run_step(cmd, cwd, env, deadline):
@@ -517,11 +596,27 @@ def supervise(port):
                 t.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(s, t)
                 say("%s を clone から写しました" % rel)
+        # レシピから harness-ios-build などを名前で呼べるように (launchd や nightly の PATH は短い)
+        path = os.pathsep.join([str(Path.home() / ".local" / "bin"), os.environ.get("PATH", "")])
         env = dict(os.environ, PORT=str(app_port), HOST="127.0.0.1", HARNESS_PREVIEW="1",
-                   HARNESS_PREVIEW_URL=url)
-        deadline = time.time() + BUILD_TIMEOUT
-        for cmd in recipe.get("setup", []) + recipe.get("build", []):
-            run_step(cmd, src, env, deadline)
+                   HARNESS_PREVIEW_URL=url, PATH=path)
+        # ビルドは同時に 1 つずつ (Mac mini では nightly のエージェントも動いている)
+        with open(PDIR / ".build-lock", "w") as build_lock:
+            waited = False
+            while True:
+                try:
+                    fcntl.flock(build_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if not waited:
+                        say("ほかのプレビューのビルドが終わるのを待っています")
+                        waited = True
+                    if STOP.is_set():
+                        raise Fail("止めました")
+                    time.sleep(1)
+            deadline = time.time() + BUILD_TIMEOUT
+            for cmd in recipe.get("setup", []) + recipe.get("build", []):
+                run_step(cmd, src, env, deadline)
 
         files = None
         if recipe["kind"] == "file":
@@ -570,6 +665,16 @@ def supervise(port):
         meta.update(state="running", url=url, ready=now())
         write_meta(port, meta)
         say("公開しました: %s" % url)
+        names = meta.get("files") or []
+        how = ("iPhone の Safari で開き、「iPhone にインストール」を押してください。"
+               if any(n.endswith(".ipa") for n in names) else
+               "Android の端末で開き、APK をダウンロードしてインストールしてください。"
+               if any(n.endswith(".apk") for n in names) else
+               "Tailscale につないだ端末のブラウザで開けます。")
+        pr_comment(meta, "### 🔍 プレビューを用意しました\n\n%s\n\n%s\n\n"
+                         "`%s` をビルドしたものです。%g 時間たつか、ほかのプレビューに枠を譲ると閉じます。"
+                         "ダッシュボードの進捗画面から作り直せます。"
+                   % (url, how, meta.get("sha", "")[:7], TTL / 3600))
 
         until = time.time() + TTL
         while not STOP.is_set():
@@ -584,6 +689,10 @@ def supervise(port):
         say("❌ %s" % e)
         final = {"state": "stopped" if STOP.is_set() else "failed",
                  "error": None if STOP.is_set() else str(e)}
+        # 公開する前に失敗したときだけ。ログは PR に貼らない (秘密が混じりうる)
+        if final["state"] == "failed" and meta.get("state") != "running":
+            pr_comment(meta, "### ⚠️ プレビューのビルドに失敗しました\n\n%s\n\n"
+                             "ログはダッシュボードの進捗画面で見られます。" % e)
     except Exception as e:  # 片付けは必ずやる
         say("❌ %r" % e)
         final = {"state": "failed", "error": repr(e)[-300:]}
@@ -615,17 +724,21 @@ elif cmd == "stop":
 elif cmd == "_supervise":
     supervise(int(args[0]))
 else:
+    usage = "使い方: harness-preview start owner/repo [--pr N [--comment] | --ref BRANCH]"
     if not args:
-        die("使い方: harness-preview start owner/repo [--pr N | --ref BRANCH]", 2)
+        die(usage, 2)
     repo, pr, ref = args[0], None, None
     rest = args[1:]
+    comment = rest[-1:] == ["--comment"]
+    if comment:
+        rest = rest[:-1]
     if rest[:1] == ["--pr"] and len(rest) == 2 and rest[1].isdigit() and int(rest[1]) > 0:
         pr = int(rest[1])
-    elif rest[:1] == ["--ref"] and len(rest) == 2:
+    elif rest[:1] == ["--ref"] and len(rest) == 2 and not comment:
         ref = rest[1]
-    elif rest:
-        die("使い方: harness-preview start owner/repo [--pr N | --ref BRANCH]", 2)
-    cmd_start(repo, pr, ref)
+    elif rest or comment:
+        die(usage, 2)
+    cmd_start(repo, pr, ref, comment)
 PYEOF
 )
 
